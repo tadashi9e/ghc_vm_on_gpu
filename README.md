@@ -42,11 +42,25 @@ To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, 
 * When resource usage crosses a threshold, a Stop-the-World parallel GC (`gc_mark_roots`, `gc_mark_propagate`, `gc_sweep`) reclaims unreachable cells and repacks free pools on the fly.
 
 ### 3. Real-Time 3-Pane Visualization Dashboard
-* **Top-Left**: Live Context Activity Map (`FREE`, `READY`, `SUSPEND`, `SPAWNED`).
-* **Top-Right**: Live Variable Binding Stream (`env_bind` memory diffusion).
-* **Bottom**: Time-series waveform of active vs. suspended concurrent processes.
+
+* **Top-Left — Live Context Activity Map (`ctx_state`)**:
+  * **Dark Navy**: `FREE` (idle / reclaimed context slot)
+  * **Green**: `READY` (actively executing micro-instructions)
+  * **Orange**: `SUSPEND` (waiting for an unbound variable to be instantiated)
+  * **White**: `SPAWNED` (newly forked goal in its first step)
+* **Top-Right — Live Variable Binding Stream (`env_bind`)**:
+  * **Dark Navy**: Unbound variable slot (`-1`)
+  * **Cyan / Magenta / Multi-color**: Single-assignment variable bound to a heap cell (hashed from the target heap index to visualize data-flow waves)
+* **Bottom — Time-Series Process Activity Waveform**:
+  * **Green area**: Active processes (`READY` + `SPAWNED`) per frame
+  * **Orange area**: Suspended processes (`SUSPEND`) stacked above active processes
 
 ![Dashboard sample of queen 9](docs/queen9.gif)
+
+#### Reading the Memory Patterns
+Because the top two panes directly dump raw physical VRAM indices (`0 .. 49,151`) without compaction, the visual patterns reflect the internal mechanics of the VM:
+* **Striped / Sparse Patterns in `env_bind` (Top-Right)**: Each predicate activation claims a fixed `24`-word register frame (`FRAME_SIZE = 24`). Input argument slots (`0 .. arity - 1`) and unused tail slots remain untouched in `env_bind`, while only newly created local logic variables (`TAG_VAR`) are written upon unification (`OP_UNIFY`). This creates periodic dark stripes interspersed with glowing stream-communication points.
+* **Mosaic Blinking in `ctx_state` (Top-Left)**: Tail-call optimization (`OP_JUMP`) reuses the same context slot in place, causing hot loops to flicker on individual pixels. After a Garbage Collection cycle, reclaimed slots are repacked into `free_ctx_pool`, so newly spawned goals fill scattered holes across the address space rather than advancing linearly.
 
 ---
 
