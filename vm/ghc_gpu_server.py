@@ -6,6 +6,7 @@ import time
 import numpy as np
 import pyopencl as cl
 import pygame
+from PIL import Image
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,6 +38,9 @@ class GhcServer:
                  kernel_path=os.path.join(
                      os.path.dirname(__file__),
                      "vm_kernel.cl")):
+        self.record_gif = True
+        self.gif_frames = []
+        self.gif_path = "dashboard.gif"
         self.host = host
         self.port = port
         self.running = True
@@ -123,6 +127,8 @@ class GhcServer:
         pygame.display.set_caption(
             f"ghc GHC VM | Step: {step} | Ready: {n_ready} | Susp: {n_suspend} | GC: {gc_count} | {elapsed_ms:.1f}ms"
         )
+        if self.record_gif:
+            self.gif_frames.append(Image.fromarray(canvas))
         pygame.display.flip()
 
     def deref_host(self, node, tag_arr, val_arr, bind_arr):
@@ -516,6 +522,18 @@ class GhcServer:
             f"peak_ctx={ctx_alloc_ptr.item(0)}, heap={used_heap}, vars={used_vars}, gc={gc_count}, time={elapsed_ms:.2f}ms"
         )
 
+        if self.record_gif and len(self.gif_frames) > 0:
+            # each frames are 50msec, but last frame is 1 second
+            durations = [50] * (len(self.gif_frames) - 1) + [1000]
+            self.gif_frames[0].save(
+                self.gif_path,
+                save_all=True,
+                append_images=self.gif_frames[1:],
+                duration=durations,
+                loop=0         # 0 : inifinite loop
+            )
+            logger.info(f"[GIF] Saved {len(self.gif_frames)} frames to {self.gif_path}")
+            self.gif_frames.clear()
         return {
             "status": status_str,
             "steps": step,
