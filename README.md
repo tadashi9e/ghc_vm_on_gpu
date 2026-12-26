@@ -123,11 +123,12 @@ swipl
 
 Measured on GPU OpenCL backend (`StepsPerFrame = 100` with live dashboard rendering):
 
-* **Takeuchi (`tarai(12, 6, 0, R)`)**: `success` in **2,908 ms** (`3,005` steps, `939,763` peak contexts, `11` GC cycles)
-* **8-Queens (`queen(8, Sols)` — 92 sols)**: `success` in **1,171 ms** (`679` steps, `7,566` peak contexts, `0` GC cycles)
-* **Sieve of Eratosthenes (`primes(100, Ps)`)**: `success` in **1,778 ms** (`1,105` steps, `24` peak contexts, `0` GC cycles)
-* **Quicksort (`qsort([5..6], Sorted)`)**: `success` in **327 ms** (`102` steps, `18` peak contexts, `0` GC cycles)
-* **Long-Running Stress Workload (102,724 steps)**: `success` with **118 GPU-resident GC cycles** averaging **1.86 ms – 4.5 ms** per pause (peak heap `1.01M` cells)
+* **Takeuchi (`tarai(12, 6, 0, R)`)**: `success` in **1,667.7 ms** (`2,987` steps, `624,313` peak contexts, `40` GC cycles)
+* **8-Queens (`queen(8, Sols)` — 92 sols)**: `success` in **770.18 ms** (`679` steps, `7,566` peak contexts, `0` GC cycles)
+* **Sieve of Eratosthenes (`primes(100, Ps)`)**: `success` in **878.11 ms** (`1,105` steps, `27` peak contexts, `0` GC cycles)
+* **Quicksort (`qsort([5..6], Sorted)`)**: `success` in **663.04 ms** (`102` steps, `19` peak contexts, `0` GC cycles)
+* **Collatz (`collatz(27, Seq)`)**: `success` in **954.25 ms** (`1502` steps, `1` peak contexts, `0` GC cycles)
+* **Long-Running Stress Workload (102,734 steps)**: `success` with **118 GPU-resident GC cycles** averaging **1.86 ms – 4.5 ms** per pause (peak heap `1.01M` cells)
 
 ---
 
