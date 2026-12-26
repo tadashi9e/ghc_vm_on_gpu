@@ -10,7 +10,7 @@
 #define PC_DONE      -1
 #define PC_FAIL      -2
 
-#define FRAME_SIZE   18
+#define FRAME_SIZE   24
 
 // Micro Op-Code definition (1 .. 22)
 #define OP_ENTER        1

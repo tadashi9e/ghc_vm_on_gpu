@@ -358,7 +358,8 @@ class GhcServer:
         for a_idx, h_node in enumerate(init_call_args):
             var_to_node[num_query_vars + a_idx] = h_node
 
-        init_var_len  = num_query_vars + init_arity
+        raw_init_vars = num_query_vars + init_arity
+        init_var_len  = ((raw_init_vars + FRAME_SIZE - 1) // FRAME_SIZE) * FRAME_SIZE
         var_alloc_ptr = np.array([init_var_len], dtype=np.int32)
         free_var_cur  = np.zeros(1, dtype=np.int32)
         free_var_cnt  = 0
