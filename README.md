@@ -46,6 +46,8 @@ To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, 
 * **Top-Right**: Live Variable Binding Stream (`env_bind` memory diffusion).
 * **Bottom**: Time-series waveform of active vs. suspended concurrent processes.
 
+![Dashboard sample of queen 9](docs/queen9.gif)
+
 ---
 
 ## Requirements
