@@ -58,6 +58,8 @@ To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, 
 
 ![Dashboard sample of queen 9](docs/queen9.gif)
 
+More visualization examples (`primes(10000)`, `queen(10)`, `queen(11)`, etc.) are available in the **[Dashboard Visualization Gallery](docs/dashboard_gallery.md)**.
+
 #### Reading the Memory Patterns
 Because the top two panes directly dump raw physical VRAM indices (`0 .. 49,151`) without compaction, the visual patterns reflect the internal mechanics of the VM:
 * **Striped / Sparse Patterns in `env_bind` (Top-Right)**: Each predicate activation claims a fixed `24`-word register frame (`FRAME_SIZE = 24`). Input argument slots (`0 .. arity - 1`) and unused tail slots remain untouched in `env_bind`, while only newly created local logic variables (`TAG_VAR`) are written upon unification (`OP_UNIFY`). This creates periodic dark stripes interspersed with glowing stream-communication points.
