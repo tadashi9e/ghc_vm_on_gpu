@@ -114,21 +114,25 @@ Upon execution, a thread transitions to `ok` on success, `fail` on guard mismatc
 
 ---
 
-## 4. Zero-ABA Parallel Garbage Collector
+## 4. Zero-ABA GPU-Resident Parallel Garbage Collector
 
-### Why Lock-Free Linked Lists Fail on GPUs
-Lock-free free-lists using `atomic_cmpxchg` suffer from the classic **ABA problem** under massive GPU thread contention: if a context or frame slot is freed, reallocated, and freed again while another thread is mid-CAS, the free-list pointer can form a self-loop (`A -> A`), causing an infinite hang inside the OpenCL kernel.
+### Eliminating ABA Deadlocks & PCIe Bottlenecks
+Lock-free linked free-lists using `atomic_cmpxchg` suffer from the classic **ABA problem** under massive GPU thread contention, causing self-loops and kernel hangs. Conversely, reading back tens of millions of mark flags to the host CPU for compaction incurs ~150–250 ms PCIe transfer stalls.
 
-### Hybrid Array-Pool + Stop-the-World GC Design
-**ghc_vm_on_gpu** eliminates all `while` CAS loops during kernel execution:
+**ghc_vm_on_gpu** solves both issues with a **GPU-Resident Atomic Compaction** design:
 
-1. **Lock-Free Allocation Phase (During VM Steps)**
-   * Each resource (`ctx`, `heap`, `frame`) maintains a pre-packed array of free indices (`free_*_pool`) and an atomic cursor (`free_*_cur`).
-   * Threads simply execute `idx = atomic_add(free_*_cur, 1)` to claim a recycled slot in `O(1)` time. Once the pool is exhausted, allocation seamlessly falls back to the bump pointer (`*_alloc_ptr`).
-2. **Stop-the-World Parallel Mark & Sweep (Host-Triggered)**
-   * Every 5 steps, the host checks resource usage. If any pool exceeds 65% capacity, kernel dispatch pauses and runs three GC kernels:
-     1. **`gc_mark_roots`**: Marks query result variables and all register frames belonging to active (`state != STATE_FREE`) contexts.
-     2. **`gc_mark_propagate`**: Iteratively propagates reachability across `TAG_VAR -> env_bind` and `TAG_STRUCT -> term_arg0..3` until a fixed point is reached (`changed_flag == 0`).
-     3. **`gc_sweep`**: Resets `env_bind[i] = -1` for unreachable variables and clears mark bits.
-3. **Host-Side Pool Repacking**
-   * Using vectorized NumPy scans (`np.flatnonzero`), the host extracts all `STATE_FREE` contexts, unmarked heap cells, and completely unmarked 24-word frames, uploading them as fresh `free_*_pool` arrays for subsequent execution steps.
+1. **Lock-Free Array Pool Allocation (During VM Execution)**
+   * Contexts (`ctx`), heap cells (`heap`), and 24-word register frames (`var`) each maintain a flat array of free indices (`free_*_pool`) and an atomic cursor (`free_*_cur`).
+   * Threads execute `idx = atomic_add(free_*_cur, 1)` to claim recycled slots in `O(1)` time without any `while` loops, falling back to bump-pointer allocation (`*_alloc_ptr`) once a pool is exhausted.
+
+2. **Working-Set Cap Triggering**
+   * Every 5 steps, the host checks allocation pointers against bounded working-set thresholds (e.g., `262K` contexts, `2.09M` heap cells, `4.19M` variable slots). Triggering GC at compact working-set caps keeps scan ranges small and prevents memory bloat.
+
+3. **Three-Phase GPU-Resident Collection**
+   * **Phase 1 — `gc_mark_roots`**: Marks query result variables and all 24-word frames belonging to active (`ctx_state != STATE_FREE`) contexts.
+   * **Phase 2 — Multi-Hop `gc_mark_propagate` (with 8x Batch Dispatch)**:
+     * Each thread walks up to **32 consecutive hops** along list tails (`term_arg1`) and variable chains (`TAG_VAR -> env_bind`) within a single kernel invocation, using `atomic_xchg(&heap_mark[cur], 2)` to avoid duplicate work.
+     * The host enqueues **8 propagation passes asynchronously** before reading back the 4-byte `changed_flag`, cutting CPU-GPU synchronization stalls by 8x.
+   * **Phase 3 — `gc_sweep_and_pack`**:
+     * A single parallel pass scans active ranges and writes unclaimed indices directly into `free_ctx_pool`, `free_heap_pool`, and `free_var_pool` via `atomic_add(free_*_cnt, 1)`, while clearing mark bits and resetting unreachable `env_bind` entries to `-1`.
+     * Only **12 bytes** (three 32-bit pool counters) are read back to the host.

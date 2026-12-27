@@ -12,7 +12,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(filename)s - %(levelname)s - %(message)s"
 )
-logger = logging.getLogger("ghc_server")
+logger = logging.getLogger("ghc_gpu_server")
 
 # Maximum VRAM Resources
 MAX_CTX  = 4194304    # 4M Contexts
@@ -32,8 +32,7 @@ PC_FAIL = -2
 WIDTH  = 1024
 HEIGHT = 512
 
-
-class GhcServer:
+class GhcGpuServer:
     def __init__(self, host="127.0.0.1", port=9999,
                  kernel_path=os.path.join(
                      os.path.dirname(__file__),
@@ -45,12 +44,15 @@ class GhcServer:
         self.port = port
         self.running = True
 
+        if kernel_path is None:
+            kernel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vm_kernel.cl")
+
         platforms = cl.get_platforms()
         devices = platforms[0].get_devices(device_type=cl.device_type.GPU)
         if not devices:
             devices = platforms[0].get_devices()
         self.device = devices[0]
-        logger.info(f"[ghc Backend] Using OpenCL device: {self.device.name}")
+        logger.info(f"[GHC GPU VM] Using OpenCL device: {self.device.name}")
 
         self.ctx = cl.Context([self.device])
         self.queue = cl.CommandQueue(self.ctx)
@@ -59,14 +61,14 @@ class GhcServer:
             kernel_src = f.read()
         self.prg = cl.Program(self.ctx, kernel_src).build()
 
-        self.knl_micro    = cl.Kernel(self.prg, "vm_step_micro")
-        self.knl_gc_roots = cl.Kernel(self.prg, "gc_mark_roots")
-        self.knl_gc_prop  = cl.Kernel(self.prg, "gc_mark_propagate")
-        self.knl_gc_sweep = cl.Kernel(self.prg, "gc_sweep")
+        self.knl_micro         = cl.Kernel(self.prg, "vm_step_micro")
+        self.knl_gc_roots      = cl.Kernel(self.prg, "gc_mark_roots")
+        self.knl_gc_prop       = cl.Kernel(self.prg, "gc_mark_propagate")
+        self.knl_gc_sweep_pack = cl.Kernel(self.prg, "gc_sweep_and_pack")
 
         pygame.init()
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
-        pygame.display.set_caption("ghc GHC Micro-Instruction VM (Zero-ABA Pool + GC)")
+        pygame.display.set_caption("GHC VM on GPU (OpenCL + GPU-Resident Parallel GC)")
         self.clock = pygame.time.Clock()
 
         self.hist_ready   = np.zeros(WIDTH, dtype=np.int32)
@@ -125,7 +127,7 @@ class GhcServer:
         surf = pygame.surfarray.make_surface(np.transpose(canvas, (1, 0, 2)))
         self.screen.blit(surf, (0, 0))
         pygame.display.set_caption(
-            f"ghc GHC VM | Step: {step} | Ready: {n_ready} | Susp: {n_suspend} | GC: {gc_count} | {elapsed_ms:.1f}ms"
+            f"GHC VM on GPU | Step: {step} | Ready: {n_ready} | Susp: {n_suspend} | GC: {gc_count} | {elapsed_ms:.1f}ms"
         )
         if self.record_gif:
             self.gif_frames.append(Image.fromarray(canvas))
@@ -189,14 +191,16 @@ class GhcServer:
         return {"type": "unknown", "tag": tag}
 
     def run_gc_and_repack(self, bufs, ctx_used, init_heap_len, heap_used, init_var_len, var_used, num_query_vars):
-        """Stop-the-World mark & seep"""
+        """Stop-the-World mark & sweep"""
         t_gc = time.perf_counter()
 
-        # 1. clear marking array
         cl.enqueue_fill_buffer(self.queue, bufs["heap_mark"], np.int32(0), 0, heap_used * 4)
         cl.enqueue_fill_buffer(self.queue, bufs["var_mark"],  np.int32(0), 0, var_used * 4)
+        zeros_1 = np.zeros(1, dtype=np.int32)
+        cl.enqueue_copy(self.queue, bufs["free_ctx_cnt"],  zeros_1)
+        cl.enqueue_copy(self.queue, bufs["free_heap_cnt"], zeros_1)
+        cl.enqueue_copy(self.queue, bufs["free_var_cnt"],  zeros_1)
 
-        # 2. collect roots
         changed = np.zeros(1, dtype=np.int32)
         self.knl_gc_roots(
             self.queue, (max(ctx_used, num_query_vars),), None,
@@ -206,71 +210,60 @@ class GhcServer:
             bufs["heap_mark"], bufs["var_mark"], bufs["changed"]
         )
 
-        # 3. marking
         prop_iters = 0
+        BATCH = 8
+        MAX_PROP_ITERS = 65536
         while True:
-            changed[0] = 0
+            changed.fill(0)
             cl.enqueue_copy(self.queue, bufs["changed"], changed)
-            self.knl_gc_prop(
-                self.queue, (heap_used,), None,
-                bufs["t_tag"], bufs["t_val"], bufs["t_ari"],
-                bufs["ta0"], bufs["ta1"], bufs["ta2"], bufs["ta3"],
-                bufs["bind"], np.int32(heap_used),
-                bufs["heap_mark"], bufs["var_mark"], bufs["changed"]
-            )
+            for _ in range(BATCH):
+                self.knl_gc_prop(
+                    self.queue, (heap_used,), None,
+                    bufs["t_tag"], bufs["t_val"], bufs["t_ari"],
+                    bufs["ta0"], bufs["ta1"], bufs["ta2"], bufs["ta3"],
+                    bufs["bind"], np.int32(heap_used),
+                    bufs["heap_mark"], bufs["var_mark"], bufs["changed"]
+                )
             cl.enqueue_copy(self.queue, changed, bufs["changed"])
-            prop_iters += 1
-            if changed.item(0) == 0 or prop_iters > 4096:
+            prop_iters += BATCH
+            if changed.item(0) == 0 or prop_iters > MAX_PROP_ITERS:
                 break
+        if changed.item(0) != 0:
+            logger.error("[GPU-GC] Mark propagation did not converge! Aborting sweep to prevent corruption.")
+            return 0, 0, 0
 
-        # 4. pre-sweep
-        c_state_host = np.zeros(ctx_used, dtype=np.int32)
-        h_mark_host  = np.zeros(heap_used, dtype=np.int32)
-        v_mark_host  = np.zeros(var_used, dtype=np.int32)
-        cl.enqueue_copy(self.queue, c_state_host, bufs["ctx_state"])
-        cl.enqueue_copy(self.queue, h_mark_host,  bufs["heap_mark"])
-        cl.enqueue_copy(self.queue, v_mark_host,  bufs["var_mark"])
+        init_frames  = init_var_len // FRAME_SIZE
+        total_frames = var_used // FRAME_SIZE
+        grid_n = max(ctx_used, heap_used, total_frames)
 
-        # 5. sweep
-        sweep_n = max(heap_used, var_used)
-        self.knl_gc_sweep(
-            self.queue, (sweep_n,), None,
-            np.int32(init_heap_len), np.int32(heap_used),
-            np.int32(init_var_len), np.int32(var_used),
-            bufs["heap_mark"], bufs["var_mark"], bufs["bind"]
+        self.knl_gc_sweep_pack(
+            self.queue, (grid_n,), None,
+            np.int32(ctx_used), bufs["ctx_state"], bufs["free_ctx_pool"], bufs["free_ctx_cnt"],
+            np.int32(init_heap_len), np.int32(heap_used), bufs["heap_mark"], bufs["free_heap_pool"], bufs["free_heap_cnt"],
+            np.int32(init_frames), np.int32(total_frames), bufs["var_mark"], bufs["bind"], bufs["free_var_pool"], bufs["free_var_cnt"]
         )
 
-        # (A) collect voids in contexts
-        free_c_idx = np.flatnonzero(c_state_host == STATE_FREE).astype(np.int32)
-        if len(free_c_idx) > 0:
-            cl.enqueue_copy(self.queue, bufs["free_ctx_pool"], free_c_idx)
-        cl.enqueue_copy(self.queue, bufs["free_ctx_cur"], np.zeros(1, dtype=np.int32))
-
-        # (B) collect voids in heap
-        free_h_idx = np.flatnonzero(h_mark_host[init_heap_len:] == 0).astype(np.int32) + init_heap_len
-        if len(free_h_idx) > 0:
-            cl.enqueue_copy(self.queue, bufs["free_heap_pool"], free_h_idx)
-        cl.enqueue_copy(self.queue, bufs["free_heap_cur"], np.zeros(1, dtype=np.int32))
-
-        # (C) collect voids in fixed-size pool
-        num_frames  = var_used // FRAME_SIZE
-        init_frames = (init_var_len + FRAME_SIZE - 1) // FRAME_SIZE
-        free_f_idx  = np.zeros(0, dtype=np.int32)
-        if num_frames > init_frames:
-            f_marks = v_mark_host[init_frames * FRAME_SIZE : num_frames * FRAME_SIZE].reshape((-1, FRAME_SIZE))
-            free_f_idx = (np.flatnonzero(np.all(f_marks == 0, axis=1)).astype(np.int32) + init_frames) * FRAME_SIZE
-            if len(free_f_idx) > 0:
-                cl.enqueue_copy(self.queue, bufs["free_var_pool"], free_f_idx)
-        cl.enqueue_copy(self.queue, bufs["free_var_cur"], np.zeros(1, dtype=np.int32))
-
+        c_cnt = np.zeros(1, dtype=np.int32)
+        h_cnt = np.zeros(1, dtype=np.int32)
+        v_cnt = np.zeros(1, dtype=np.int32)
+        cl.enqueue_copy(self.queue, c_cnt, bufs["free_ctx_cnt"])
+        cl.enqueue_copy(self.queue, h_cnt, bufs["free_heap_cnt"])
+        cl.enqueue_copy(self.queue, v_cnt, bufs["free_var_cnt"])
+        cl.enqueue_copy(self.queue, bufs["free_ctx_cur"],  zeros_1)
+        cl.enqueue_copy(self.queue, bufs["free_heap_cur"], zeros_1)
+        cl.enqueue_copy(self.queue, bufs["free_var_cur"],  zeros_1)
         gc_ms = (time.perf_counter() - t_gc) * 1000.0
         logger.info(
-            f"[GC] Repacked in {gc_ms:.2f}ms (iters={prop_iters}, "
-            f"recycled ctx={len(free_c_idx)}, heap={len(free_h_idx)}, frames={len(free_f_idx)})"
+            f"[GPU-GC] {gc_ms:.2f}ms (iters={prop_iters}, "
+            f"recycled ctx={c_cnt.item(0)}, heap={h_cnt.item(0)}, frames={v_cnt.item(0)})"
         )
-        return len(free_c_idx), len(free_h_idx), len(free_f_idx)
+        return int(c_cnt.item(0)), int(h_cnt.item(0)), int(v_cnt.item(0))
+
 
     def execute_program(self, payload):
+        ctx_limit  = min(MAX_CTX  * 0.65, 262144)
+        heap_limit = min(MAX_HEAP * 0.65, 2097152)
+        var_limit  = min(MAX_VARS * 0.65, 4194304)
         mf = cl.mem_flags
 
         inst_op   = np.array(payload["inst_op"],   dtype=np.int32)
@@ -320,6 +313,7 @@ class GhcServer:
         b_ctx_tpl_base  = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=ctx_tpl_base)
         b_free_ctx_pool = cl.Buffer(self.ctx, mf.READ_WRITE, size=MAX_CTX * 4)
         b_free_ctx_cur  = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=free_ctx_cur)
+        b_free_ctx_cnt  = cl.Buffer(self.ctx, mf.READ_WRITE, size=4)
         b_ctx_alloc_ptr = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=ctx_alloc_ptr)
 
         # (B) term heaps & pool
@@ -352,6 +346,7 @@ class GhcServer:
         b_ta3            = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=t_a3)
         b_free_heap_pool = cl.Buffer(self.ctx, mf.READ_WRITE, size=MAX_HEAP * 4)
         b_free_heap_cur  = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=free_heap_cur)
+        b_free_heap_cnt  = cl.Buffer(self.ctx, mf.READ_WRITE, size=4)
         b_heap_ptr       = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=heap_alloc_ptr)
 
         # (C) variables bindings & pool
@@ -374,9 +369,10 @@ class GhcServer:
         b_v2n           = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=var_to_node)
         b_free_var_pool = cl.Buffer(self.ctx, mf.READ_WRITE, size=(MAX_VARS // FRAME_SIZE + 1) * 4)
         b_free_var_cur  = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=free_var_cur)
+        b_free_var_cnt  = cl.Buffer(self.ctx, mf.READ_WRITE, size=4)
         b_var_ptr       = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=var_alloc_ptr)
 
-        # (D) micro operation pool
+        # (D) micro operation table
         b_i_op   = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=inst_op)
         b_i_a0   = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=inst_a0)
         b_i_a1   = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=inst_a1)
@@ -405,9 +401,9 @@ class GhcServer:
             "t_tag": b_t_tag, "t_val": b_t_val, "t_ari": b_t_ari,
             "ta0": b_ta0, "ta1": b_ta1, "ta2": b_ta2, "ta3": b_ta3,
             "bind": b_bind,
-            "free_ctx_pool": b_free_ctx_pool, "free_ctx_cur": b_free_ctx_cur,
-            "free_heap_pool": b_free_heap_pool, "free_heap_cur": b_free_heap_cur,
-            "free_var_pool": b_free_var_pool, "free_var_cur": b_free_var_cur,
+            "free_ctx_pool": b_free_ctx_pool, "free_ctx_cur": b_free_ctx_cur, "free_ctx_cnt": b_free_ctx_cnt,
+            "free_heap_pool": b_free_heap_pool, "free_heap_cur": b_free_heap_cur, "free_heap_cnt": b_free_heap_cnt,
+            "free_var_pool": b_free_var_pool, "free_var_cur": b_free_var_cur, "free_var_cnt": b_free_var_cnt,
         }
 
         self.hist_ready.fill(0)
@@ -439,7 +435,6 @@ class GhcServer:
                 b_status, b_active
             )
 
-            # GC
             if step % 5 == 0:
                 cl.enqueue_copy(self.queue, ctx_alloc_ptr,  b_ctx_alloc_ptr)
                 cl.enqueue_copy(self.queue, heap_alloc_ptr, b_heap_ptr)
@@ -448,9 +443,9 @@ class GhcServer:
                 cl.enqueue_copy(self.queue, free_heap_cur,  b_free_heap_cur)
                 cl.enqueue_copy(self.queue, free_var_cur,   b_free_var_cur)
 
-                need_ctx  = (ctx_alloc_ptr.item(0)  > MAX_CTX  * 0.65) and (free_ctx_cur.item(0)  >= free_ctx_cnt)
-                need_heap = (heap_alloc_ptr.item(0) > MAX_HEAP * 0.65) and (free_heap_cur.item(0) >= free_heap_cnt)
-                need_var  = (var_alloc_ptr.item(0)  > MAX_VARS * 0.65) and (free_var_cur.item(0)  >= free_var_cnt)
+                need_ctx  = (ctx_alloc_ptr.item(0)  > ctx_limit)  and (free_ctx_cur.item(0)  >= free_ctx_cnt)
+                need_heap = (heap_alloc_ptr.item(0) > heap_limit) and (free_heap_cur.item(0) >= free_heap_cnt)
+                need_var  = (var_alloc_ptr.item(0)  > var_limit)  and (free_var_cur.item(0)  >= free_var_cnt)
 
                 if need_ctx or need_heap or need_var:
                     free_ctx_cnt, free_heap_cnt, free_var_cnt = self.run_gc_and_repack(
@@ -476,7 +471,6 @@ class GhcServer:
             cl.enqueue_copy(self.queue, active_flag, b_active)
             if active_flag.item(0) == 0 or not self.running:
                 break
-
         self.queue.finish()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -518,7 +512,7 @@ class GhcServer:
 
         status_str = "fail" if status_flag.item(0) == PC_FAIL else "success"
         logger.info(
-            f"[ghc Backend] Done: status={status_str}, steps={step}, "
+            f"[GHC GPU VM] Done: status={status_str}, steps={step}, "
             f"peak_ctx={ctx_alloc_ptr.item(0)}, heap={used_heap}, vars={used_vars}, gc={gc_count}, time={elapsed_ms:.2f}ms"
         )
 
@@ -549,7 +543,7 @@ class GhcServer:
             srv.bind((self.host, self.port))
             srv.listen(5)
             srv.settimeout(0.5)
-            logger.info(f"[ghc Backend] Listening on {self.host}:{self.port} ...")
+            logger.info(f"[GHC GPU VM] Listening on {self.host}:{self.port} ...")
 
             while self.running:
                 for event in pygame.event.get():
@@ -561,7 +555,7 @@ class GhcServer:
                     continue
 
                 with conn:
-                    logger.info("[ghc Backend] accept connection")
+                    logger.info("[GHC GPU VM] accept connection")
                     buf = b""
                     while not buf.endswith(b"\n"):
                         chunk = conn.recv(65536)
@@ -574,18 +568,16 @@ class GhcServer:
                         payload = json.loads(buf.decode("utf-8"))
                         result = self.execute_program(payload)
                     except Exception as e:
-                        logger.exception("[ghc Backend] Execution error")
+                        logger.exception("[GHC GPU VM] Execution error")
                         result = {
                             "status": "error", "message": str(e),
                             "steps": 0, "contexts": 0, "gc_count": 0,
                             "elapsed_ms": 0, "bindings": {}
                         }
-
                     resp_bytes = (json.dumps(result) + "\n").encode("utf-8")
                     conn.sendall(resp_bytes)
-
         pygame.quit()
 
 if __name__ == "__main__":
-    server = GhcServer()
+    server = GhcGpuServer()
     server.serve_forever()

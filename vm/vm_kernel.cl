@@ -1,5 +1,5 @@
 // =====================================================================
-// xector GHC Micro-Instruction VM Kernel (Zero-ABA Array Pool Edition)
+// ghc_vm_on_gpu Kernel (32-Hop Mark & GPU-Resident Atomic Compaction)
 // =====================================================================
 
 #define STATE_FREE    0
@@ -187,7 +187,7 @@ __kernel void vm_step_micro(
 
   if (state == STATE_SPAWNED) {
     ctx_state[i] = STATE_READY;
-    *active_flag = 1;
+    atomic_or(active_flag, 1);
     return;
   }
 
@@ -279,7 +279,7 @@ __kernel void vm_step_micro(
       ctx_susp_flag[i] = 0;
       ctx_pc[i]        = a0;
       ctx_state[i]     = STATE_SUSPEND;
-      *active_flag     = 1;
+      atomic_or(active_flag, 1);
       return;
     } else {
       next_pc = (ok >= 0) ? ok : PC_FAIL;
@@ -438,7 +438,7 @@ __kernel void vm_step_micro(
           if (prev == -1) {
             next_pc = ok;
           } else {
-            *active_flag = 1;
+            atomic_or(active_flag, 1);
             return;
           }
         }
@@ -482,7 +482,7 @@ __kernel void vm_step_micro(
           var_to_node[f_last + 1] = args_v[ar - 1];
           mem_fence(CLK_GLOBAL_MEM_FENCE);
           ctx_fp[i]    = f_last;
-          *active_flag = 1;
+          atomic_or(active_flag, 1);
           return;
         }
       } else {
@@ -495,7 +495,7 @@ __kernel void vm_step_micro(
     int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
     if (term_tag[u] == TAG_VAR || term_tag[v] == TAG_VAR) {
       ctx_state[i] = STATE_SUSPEND;
-      *active_flag = 1;
+      atomic_or(active_flag, 1);
       return;
     }
     if (term_tag[u] != TAG_INT || term_tag[v] != TAG_INT) {
@@ -535,6 +535,9 @@ __kernel void vm_step_micro(
     }
   }
   // -----------------------------------------------------------------
+  // 4. State Transition
+  // -----------------------------------------------------------------
+
   if (next_pc == PC_DONE) {
     ctx_state[i] = STATE_FREE;
   } else if (next_pc == PC_FAIL) {
@@ -542,11 +545,11 @@ __kernel void vm_step_micro(
     ctx_state[i] = STATE_FREE;
   } else {
     ctx_pc[i]    = next_pc;
-    *active_flag = 1;
+    atomic_or(active_flag, 1);
   }
 }
 // =====================================================================
-// Stop-the-World mark & seep
+// Stop-the-World mark & sweep (32 hops)
 // =====================================================================
 __kernel void gc_mark_roots(
     __global const int* restrict ctx_state,
@@ -568,7 +571,7 @@ __kernel void gc_mark_roots(
     var_mark[i] = 1;
     int qnode = query_var_nodes[i];
     if (qnode >= 0) heap_mark[qnode] = 1;
-    *changed_flag = 1;
+    atomic_or(changed_flag, 1);
   }
   if (i >= max_ctx) return;
   int st = ctx_state[i];
@@ -584,7 +587,7 @@ __kernel void gc_mark_roots(
       }
     }
   }
-  *changed_flag = 1;
+  atomic_or(changed_flag, 1);
 }
 __kernel void gc_mark_propagate(
     __global const int* restrict term_tag,
@@ -602,52 +605,97 @@ __kernel void gc_mark_propagate(
                                 ) {
   int n = get_global_id(0);
   if (n >= heap_used || heap_mark[n] != 1) return;
-  heap_mark[n] = 2;
-  int tag = term_tag[n];
-  if (tag == TAG_VAR) {
-    int vid = term_val[n];
-    if (vid >= 0) {
-      var_mark[vid] = 1;
-      int bound = env_bind[vid];
-      if (bound >= 0 && heap_mark[bound] == 0) {
-        heap_mark[bound] = 1;
-        *changed_flag = 1;
+  int cur = n;
+  for (int hop = 0; hop < 32; ++hop) {
+    if (cur < 0 || cur >= heap_used) break;
+    if (atomic_xchg(&heap_mark[cur], 2) != 1) break;
+    int tag = term_tag[cur];
+    if (tag == TAG_VAR) {
+      int vid = term_val[cur];
+      if (vid >= 0) {
+        var_mark[vid] = 1;
+        int bound = env_bind[vid];
+        if (bound >= 0 && bound < heap_used &&
+            atomic_cmpxchg(&heap_mark[bound], 0, 1) == 0) {
+          cur = bound;
+          continue;
+        }
       }
-    }
-  } else if (tag == TAG_STRUCT) {
-    int ar = term_arity[n];
-    int c[4];
-    c[0] = term_arg0[n]; c[1] = term_arg1[n];
-    c[2] = term_arg2[n]; c[3] = term_arg3[n];
-    for (int k = 0; k < ar; ++k) {
-      int child = c[k];
-      if (child >= 0 && heap_mark[child] == 0) {
-        heap_mark[child] = 1;
-        *changed_flag = 1;
+      break;
+    } else if (tag == TAG_STRUCT) {
+      int ar = term_arity[cur];
+      if (ar == 0) break;
+      int c[4];
+      c[0] = term_arg0[cur]; c[1] = term_arg1[cur];
+      c[2] = term_arg2[cur]; c[3] = term_arg3[cur];
+      for (int k = 0; k < ar - 1; ++k) {
+        int child = c[k];
+        if (child >= 0 && child < heap_used &&
+            atomic_cmpxchg(&heap_mark[child], 0, 1) == 0) {
+          atomic_or(changed_flag, 1);
+        }
       }
+      int last_child = c[ar - 1];
+      if (last_child >= 0 && last_child < heap_used &&
+          atomic_cmpxchg(&heap_mark[last_child], 0, 1) == 0) {
+        cur = last_child;
+        continue;
+      }
+      break;
+    } else {
+      break;
     }
   }
+  if (cur >= 0 && cur < heap_used && heap_mark[cur] == 1) {
+    atomic_or(changed_flag, 1);
+  }
 }
-__kernel void gc_sweep(
+__kernel void gc_sweep_and_pack(
+    const int ctx_used,
+    __global const int* restrict ctx_state,
+    __global int*       restrict free_ctx_pool,
+    __global int*       restrict free_ctx_cnt,
     const int init_heap_end,
     const int heap_used,
-    const int init_var_end,
-    const int var_used,
-    __global int* restrict heap_mark,
-    __global int* restrict var_mark,
-    __global int* restrict env_bind
-                       ) {
+    __global int*       restrict heap_mark,
+    __global int*       restrict free_heap_pool,
+    __global int*       restrict free_heap_cnt,
+    const int init_frames,
+    const int total_frames,
+    __global int*       restrict var_mark,
+    __global int*       restrict env_bind,
+    __global int*       restrict free_var_pool,
+    __global int*       restrict free_var_cnt
+                                ) {
   int i = get_global_id(0);
+  if (i < ctx_used) {
+    if (ctx_state[i] == STATE_FREE) {
+      int pos = atomic_add(free_ctx_cnt, 1);
+      free_ctx_pool[pos] = i;
+    }
+  }
   if (i >= init_heap_end && i < heap_used) {
-    if (heap_mark[i] != 0) {
+    if (heap_mark[i] == 0) {
+      int pos = atomic_add(free_heap_cnt, 1);
+      free_heap_pool[pos] = i;
+    } else {
       heap_mark[i] = 0;
     }
   }
-  if (i >= init_var_end && i < var_used) {
-    if (var_mark[i] == 0) {
-      env_bind[i] = -1;
-    } else {
-      var_mark[i] = 0;
+  if (i >= init_frames && i < total_frames) {
+    int base = i * FRAME_SIZE;
+    bool all_free = true;
+    for (int k = 0; k < FRAME_SIZE; ++k) {
+      if (var_mark[base + k] != 0) {
+        all_free = false;
+        var_mark[base + k] = 0;
+      } else {
+        env_bind[base + k] = -1;
+      }
+    }
+    if (all_free) {
+      int pos = atomic_add(free_var_cnt, 1);
+      free_var_pool[pos] = base;
     }
   }
 }
