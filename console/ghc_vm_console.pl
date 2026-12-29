@@ -32,6 +32,8 @@ opcode(match_struct, 19).
 opcode(get_arg,      20).
 opcode(make_struct,  21).
 opcode(set_arg,      22).
+opcode(inc,      23).
+opcode(dec,      24).
 
 % Special PC constants
 pc_done(-1).
@@ -615,14 +617,10 @@ emit_call_micro(_, _, Builtin/3, 3, [S0, S1, OutS], _, RestBody, Slot, Slot, I0,
     body_next_pc(RestBody, I0, NextPC),
     emit_micro(OpName, reg(S0), reg(S1), reg(OutS), NextPC, fail, I0, I1, _).
 
-emit_call_micro(_, _, Builtin/2, 2, [S0, OutS], _, RestBody, Slot0, Slot1, I0, I1) :-
-    member(Builtin-OpName, ['__inc__'-add, '__dec__'-sub]), !,
-    OneSlot = Slot0, Slot1 is Slot0 + 1,
-    emit_micro(put_int, integer(1), empty, reg(OneSlot),
-               pc(PC2), fail, I0, Ia, _),
-    current_pc(Ia, PC2),
-    body_next_pc(RestBody, Ia, NextPC),
-    emit_micro(OpName, reg(S0), reg(OneSlot), reg(OutS), NextPC, fail, Ia, I1, _).
+emit_call_micro(_, _, Builtin/2, 2, [S0, OutS], _, RestBody, Slot, Slot, I0, I1) :-
+    member(Builtin-OpName, ['__inc__'-inc, '__dec__'-dec]), !,
+    body_next_pc(RestBody, I0, NextPC),
+    emit_micro(OpName, reg(S0), empty, reg(OutS), NextPC, fail, I0, I1, _).
 
 emit_call_micro(_, Kind2, PredKey, Arity, ArgSlots, EntryMap, RestBody, Slot, Slot, I0, I1) :-
     member(PredKey-TargetPC, EntryMap), !,

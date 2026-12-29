@@ -35,6 +35,8 @@
 #define OP_GET_ARG     20
 #define OP_MAKE_STRUCT 21
 #define OP_SET_ARG     22
+#define OP_INC         23
+#define OP_DEC         24
 
 #define TAG_VAR       0
 #define TAG_INT       1
@@ -490,24 +492,34 @@ __kernel void vm_step_micro(
       }
     }
   }
-  else if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD) {
+  else if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD ||
+           op == OP_INC || op == OP_DEC) {
     int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR || term_tag[v] == TAG_VAR) {
+    int v_tag;
+    int v_val;
+    if (op == OP_INC || op == OP_DEC) {
+      v_tag = TAG_INT;
+      v_val = 1;
+    } else {
+      int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
+      v_tag = term_tag[v];
+      v_val = term_val[v];
+    }
+    if (term_tag[u] == TAG_VAR || v_tag == TAG_VAR) {
       ctx_state[i] = STATE_SUSPEND;
       atomic_or(active_flag, 1);
       return;
     }
-    if (term_tag[u] != TAG_INT || term_tag[v] != TAG_INT) {
+    if (term_tag[u] != TAG_INT || v_tag != TAG_INT) {
       next_pc = fail;
-    } else if ((op == OP_DIV || op == OP_MOD) && term_val[v] == 0) {
+    } else if ((op == OP_DIV || op == OP_MOD) && v_val == 0) {
       next_pc = fail;
     } else {
       int x = term_val[u];
-      int y = term_val[v];
+      int y = v_val;
       int res = 0;
-      if (op == OP_ADD) res = x + y;
-      else if (op == OP_SUB) res = x - y;
+      if (op == OP_ADD || op == OP_INC) res = x + y;
+      else if (op == OP_SUB || op == OP_DEC) res = x - y;
       else if (op == OP_MUL) res = x * y;
       else if (op == OP_DIV) res = x / y;
       else if (op == OP_MOD) res = x % y;

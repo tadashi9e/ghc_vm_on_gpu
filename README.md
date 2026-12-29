@@ -35,7 +35,7 @@ To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, 
 * **Control & Frame Management**: `OP_ENTER` (direct parent-frame argument copy), `OP_SPAWN` (lock-free parallel goal creation), `OP_JUMP` (zero-overhead tail-call optimization), `OP_SUSPEND` (non-deterministic guard suspension).
 * **Guard Matching**: `OP_MATCH_INT`, `OP_MATCH_NIL`, `OP_MATCH_LIST`, `OP_MATCH_STRUCT`, `OP_GET_ARG`, `OP_CMP`.
 * **Term Construction & Unification**: `OP_PUT_INT`, `OP_PUT_NIL`, `OP_MAKE_LIST`, `OP_MAKE_STRUCT`, `OP_SET_ARG`, `OP_UNIFY` (parallel recursive unification).
-* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD`.
+* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD` and `OP_INC`, `OP_DEC` for optimization.
 
 ### 2. Zero-ABA GPU-Resident Parallel Garbage Collector
 * **Lock-Free Array Pool Allocation**: Contexts, heap cells, and fixed-size register frames (`FRAME_SIZE = 24`) are claimed via atomic bump pointers (`atomic_add`) over pre-packed free-index pools—eliminating lock-free CAS ABA deadlocks.
