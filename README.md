@@ -30,12 +30,12 @@ ghc_vm_on_gpu/
 
 ## Key Architecture & Features
 
-### 1. Uniform 3-Tuple CPS Micro-Instruction Set (22 Opcodes)
+### 1. Uniform 3-Tuple CPS Micro-Instruction Set (27 Opcodes)
 To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, GIRL instructions are lowered into flat, fixed-width 3-tuple CPS records (`op, a0, a1, out, ok, fail`):
 * **Control & Frame Management**: `OP_ENTER` (direct parent-frame argument copy), `OP_SPAWN` (lock-free parallel goal creation), `OP_JUMP` (zero-overhead tail-call optimization), `OP_SUSPEND` (non-deterministic guard suspension).
-* **Guard Matching**: `OP_MATCH_INT`, `OP_MATCH_NIL`, `OP_MATCH_LIST`, `OP_MATCH_STRUCT`, `OP_GET_ARG`, `OP_CMP`.
+* **Guard Matching**: `OP_MATCH_INT`, `OP_MATCH_NIL`, `OP_MATCH_LIST`, `OP_MATCH_STRUCT`, `OP_GET_ARG`, `OP_CMP`, and `OP_CMP_I` for optimization.
 * **Term Construction & Unification**: `OP_PUT_INT`, `OP_PUT_NIL`, `OP_MAKE_LIST`, `OP_MAKE_STRUCT`, `OP_SET_ARG`, `OP_UNIFY` (parallel recursive unification).
-* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD` and `OP_INC`, `OP_DEC` for optimization.
+* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD` and `OP_ADD_I`, `OP_SUB_I`, `OP_MUL_I`, `OP_DIV_I`, `OP_MOD_I` for optimization.
 
 ### 2. Zero-ABA GPU-Resident Parallel Garbage Collector
 * **Lock-Free Array Pool Allocation**: Contexts, heap cells, and fixed-size register frames (`FRAME_SIZE = 24`) are claimed via atomic bump pointers (`atomic_add`) over pre-packed free-index pools—eliminating lock-free CAS ABA deadlocks.

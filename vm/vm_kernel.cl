@@ -35,8 +35,12 @@
 #define OP_GET_ARG     20
 #define OP_MAKE_STRUCT 21
 #define OP_SET_ARG     22
-#define OP_INC         23
-#define OP_DEC         24
+#define OP_CMP_I       23
+#define OP_ADD_I       24
+#define OP_SUB_I       25
+#define OP_MUL_I       26
+#define OP_DIV_I       27
+#define OP_MOD_I       28
 
 #define TAG_VAR       0
 #define TAG_INT       1
@@ -326,15 +330,25 @@ __kernel void vm_step_micro(
       next_pc = fail;
     }
   }
-  else if (op == OP_CMP) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR || term_tag[v] == TAG_VAR) {
+  else if (op == OP_CMP || op == OP_CMP_I) {
+    const int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
+    int v_tag;
+    int v_val;
+    if (op == OP_CMP_I) {
+      v_tag = TAG_INT;
+      v_val = a1;
+    } else {
+      const int v = deref(var_to_node[fp + a1],
+                          term_tag, term_val, env_bind);
+      v_tag = term_tag[v];
+      v_val = term_val[v];
+    }
+    if (term_tag[u] == TAG_VAR || v_tag == TAG_VAR) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-    } else if (term_tag[u] == TAG_INT && term_tag[v] == TAG_INT) {
-      int x = term_val[u];
-      int y = term_val[v];
+    } else if (term_tag[u] == TAG_INT && v_tag == TAG_INT) {
+      const int x = term_val[u];
+      const int y = v_val;
       bool cond = false;
       if (out == 0) cond = (x <  y);
       if (out == 1) cond = (x <= y);
@@ -492,16 +506,22 @@ __kernel void vm_step_micro(
       }
     }
   }
-  else if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD ||
-           op == OP_INC || op == OP_DEC) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
+  else if (op == OP_ADD || op == OP_ADD_I ||
+           op == OP_SUB || op == OP_SUB_I ||
+           op == OP_MUL || op == OP_MUL_I ||
+           op == OP_DIV || op == OP_DIV_I ||
+           op == OP_MOD || op == OP_MOD_I) {
+    const int u = deref(var_to_node[fp + a0],
+                        term_tag, term_val, env_bind);
     int v_tag;
     int v_val;
-    if (op == OP_INC || op == OP_DEC) {
+    if (op == OP_ADD_I || op == OP_SUB_I || op == OP_MUL_I ||
+        op == OP_DIV_I || op == OP_MOD_I) {
       v_tag = TAG_INT;
-      v_val = 1;
+      v_val = a1;
     } else {
-      int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
+      const int v = deref(var_to_node[fp + a1],
+                          term_tag, term_val, env_bind);
       v_tag = term_tag[v];
       v_val = term_val[v];
     }
@@ -512,32 +532,42 @@ __kernel void vm_step_micro(
     }
     if (term_tag[u] != TAG_INT || v_tag != TAG_INT) {
       next_pc = fail;
-    } else if ((op == OP_DIV || op == OP_MOD) && v_val == 0) {
+    } else if ((op == OP_DIV || op == OP_DIV_I ||
+                op == OP_MOD || op == OP_MOD_I) &&
+               v_val == 0) {
       next_pc = fail;
     } else {
-      int x = term_val[u];
-      int y = v_val;
+      const int x = term_val[u];
+      const int y = v_val;
       int res = 0;
-      if (op == OP_ADD || op == OP_INC) res = x + y;
-      else if (op == OP_SUB || op == OP_DEC) res = x - y;
-      else if (op == OP_MUL) res = x * y;
-      else if (op == OP_DIV) res = x / y;
-      else if (op == OP_MOD) res = x % y;
-      int res_node = alloc_heap(free_heap_pool, free_heap_cur, free_heap_cnt, heap_alloc_ptr, max_heap);
-      if (res_node < 0) { *status_flag = PC_FAIL; ctx_state[i] = STATE_FREE; return; }
+      if (op == OP_ADD || op == OP_ADD_I) res = x + y;
+      else if (op == OP_SUB || op == OP_SUB_I) res = x - y;
+      else if (op == OP_MUL || op == OP_MUL_I) res = x * y;
+      else if (op == OP_DIV || op == OP_DIV_I) res = x / y;
+      else if (op == OP_MOD || op == OP_MOD_I) res = x % y;
+      const int res_node = alloc_heap(
+          free_heap_pool, free_heap_cur, free_heap_cnt,
+          heap_alloc_ptr, max_heap);
+      if (res_node < 0) {
+        *status_flag = PC_FAIL;
+        ctx_state[i] = STATE_FREE;
+        return;
+      }
       term_tag[res_node]   = TAG_INT;
       term_val[res_node]   = res;
       term_arity[res_node] = 0;
       mem_fence(CLK_GLOBAL_MEM_FENCE);
-      int dst_node = deref(var_to_node[fp + out], term_tag, term_val, env_bind);
+      const int dst_node = deref(var_to_node[fp + out],
+                                 term_tag, term_val, env_bind);
       if (term_tag[dst_node] == TAG_VAR) {
-        int var_id = term_val[dst_node];
-        int prev = atomic_cmpxchg(&env_bind[var_id], -1, res_node);
+        const int var_id = term_val[dst_node];
+        const int prev = atomic_cmpxchg(&env_bind[var_id], -1, res_node);
         if (prev == -1) {
           next_pc = ok;
         } else {
-          int bound_u = deref(prev, term_tag, term_val, env_bind);
-          next_pc = (term_tag[bound_u] == TAG_INT && term_val[bound_u] == res) ? ok : fail;
+          const int bound_u = deref(prev, term_tag, term_val, env_bind);
+          next_pc = (term_tag[bound_u] == TAG_INT && term_val[bound_u] == res)
+              ? ok : fail;
         }
       } else if (term_tag[dst_node] == TAG_INT && term_val[dst_node] == res) {
         next_pc = ok;
