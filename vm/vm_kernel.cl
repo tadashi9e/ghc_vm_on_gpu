@@ -1,5 +1,7 @@
 // =====================================================================
-// ghc_vm_on_gpu Kernel (32-Hop Mark & GPU-Resident Atomic Compaction)
+// GHC GPU VM Kernel (32-bit Tagged Word + Unified Heap Architecture)
+// - Unified Heap: REF (1w), LIST (2w), STRUCT (1+N w); INT/ATOM immediate
+// - Fixed Context Registers: reg_file[ctx_id * 24 + r]
 // =====================================================================
 
 #define STATE_FREE    0
@@ -7,15 +9,51 @@
 #define STATE_SUSPEND 2
 #define STATE_SPAWNED 3
 
-#define PC_DONE      -1
-#define PC_FAIL      -2
-#define PC_ERROR_NO_CTX -10
+#define PC_DONE          -1
+#define PC_FAIL          -2
+#define PC_ERROR_NO_CTX  -10
 #define PC_ERROR_NO_VARS -11
 #define PC_ERROR_NO_HEAP -12
 
-#define FRAME_SIZE   24
+#define FRAME_SIZE 24
 
-// Micro Op-Code definition (1 .. 22)
+// Tagged Word Layout: [31..3: payload (29-bit signed)] [2..0: tag (3-bit)]
+#define TAG_MASK      0x7
+#define TAG_SHIFT     3
+
+#define TAG_REF       0
+#define TAG_INT       1
+#define TAG_ATOM      2
+#define TAG_LIST      3
+#define TAG_STRUCT    4
+#define TAG_UNBOUND   5
+#define TAG_HDR       6
+#define TAG_FORWARDED 7
+
+#define FID_NIL       0
+#define FID_CONS      11
+
+#define GET_TAG(w)      ((w) & TAG_MASK)
+#define GET_VAL(w)      ((w) >> TAG_SHIFT)
+
+#define INT29_MIN  (-268435456)  // -2^28
+#define INT29_MAX  (268435455)   //  2^28 - 1
+
+#define IS_INT29(n) ((long)(n) >= INT29_MIN && (long)(n) <= INT29_MAX)
+
+#define MAKE_INT(n)     ((int)((((uint)(n) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_INT))
+#define MAKE_REF(p)     ((int)((((uint)(p) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_REF))
+#define MAKE_ATOM(a)    ((int)((((uint)(a) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_ATOM))
+#define MAKE_LIST(p)    ((int)((((uint)(p) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_LIST))
+#define MAKE_STRUCT(p)  ((int)((((uint)(p) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_STRUCT))
+#define MAKE_UNBOUND(p) ((int)((((uint)(p) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_UNBOUND))
+#define MAKE_FWD(p)     ((int)((((uint)(p) & 0x1FFFFFFFu) << TAG_SHIFT) | (uint)TAG_FORWARDED))
+
+#define MAKE_STRUCT_HDR(fid, arity) ((((arity) & 0xFF) << 24) | (((fid) & 0x1FFFFF) << 3) | TAG_HDR)
+#define GET_HDR_ARITY(hdr)          (((uint)(hdr) >> 24) & 0xFF)
+#define GET_HDR_FID(hdr)            (((hdr) >> 3) & 0x1FFFFF)
+
+// Micro-instructions
 #define OP_ENTER        1
 #define OP_SPAWN        2
 #define OP_JUMP         3
@@ -44,50 +82,41 @@
 #define OP_MUL_I       26
 #define OP_DIV_I       27
 #define OP_MOD_I       28
+#define OP_PUT_VAR     29
 
-#define TAG_VAR       0
-#define TAG_INT       1
-#define TAG_STRUCT    2
-#define TAG_FORWARDED 99
-
-#define FID_NIL      10
-#define FID_CONS     11
+#define CMP_LT 0
+#define CMP_LE 1
+#define CMP_GT 2
+#define CMP_GE 3
+#define CMP_EQ 4
+#define CMP_NE 5
 
 // ---------------------------------------------------------------------
-// Utilities
+// Dereference (follows REF chains within Unified Heap)
 // ---------------------------------------------------------------------
-
-#define DEBUG_FAIL
-//  printf("step=%d: FAIL at line %d, ctx=%d, pc=%d, op=%d, a0=%d, a1=%d out=%d\n", \
-//         step, __LINE__, i, pc, op, a0, a1, out)
-
-inline int deref(int node,
-                 __global       int* restrict term_tag,
-                 __global       int* restrict term_val,
-                 __global       int* restrict env_bind) {
+inline int deref(int word, __global int* restrict heap) {
   int steps = 0;
-  while (node >= 0 && atomic_add(&term_tag[node], 0) == TAG_VAR) {
-    if (steps >= 65536) {
-      printf("too deep reference\n");
-      break;
-    }
-    int var_id = atomic_add(&term_val[node], 0);
-    if (var_id < 0) break;
-    int bound = atomic_add(&env_bind[var_id], 0);
-    if (bound < 0 || bound == node) break;
-    node = bound;
+  while (GET_TAG(word) == TAG_REF && steps < 65536) {
+    int ptr = GET_VAL(word);
+    if (ptr < 0) break;
+    int next = atomic_add(&heap[ptr], 0);
+    if (GET_TAG(next) == TAG_UNBOUND) break;
+    if (next == word) break; // Self-reference = unbound variable
+    word = next;
     steps++;
   }
-  return node;
+  return word;
 }
 
-// Allocation (context)
+// ---------------------------------------------------------------------
+// Allocators
+// ---------------------------------------------------------------------
 inline int alloc_ctx(__global const int* restrict free_ctx_pool,
                      __global int*       restrict free_ctx_cur,
                      const int                    free_ctx_cnt,
                      __global int*       restrict ctx_alloc_ptr,
                      const int                    max_ctx) {
-  if (*free_ctx_cur < free_ctx_cnt) {
+  if (atomic_add(free_ctx_cur, 0) < free_ctx_cnt) {
     int p_idx = atomic_add(free_ctx_cur, 1);
     if (p_idx < free_ctx_cnt) {
       return free_ctx_pool[p_idx];
@@ -98,48 +127,21 @@ inline int alloc_ctx(__global const int* restrict free_ctx_pool,
   return idx;
 }
 
-// Allocation (heap)
-inline int alloc_heap(__global int*       restrict heap_alloc_ptr,
-                      const int                    max_heap) {
-  const int idx = atomic_add(heap_alloc_ptr, 1);
-  if (idx >= max_heap) return -1;
+inline int alloc_heap_words(__global int* restrict heap_alloc_ptr,
+                            const int              n_words,
+                            const int              max_heap) {
+  int idx = atomic_add(heap_alloc_ptr, n_words);
+  if (idx + n_words > max_heap) return -1;
   return idx;
 }
 
-// Allocation (frame)
-// alloc_frame 内: L1/L2書き込み順序逆転を防ぐため、冗長な非アトミック初期化を削除
-inline int alloc_frame(__global const int* restrict free_var_pool,
-                       __global int*       restrict free_var_cur,
-                       const int                    free_var_cnt,
-                       __global int*       restrict var_to_node,
-                       __global int*       restrict var_alloc_ptr,
-                       __global int*       restrict frame_mark,
-                       const int                    max_vars) {
-  int fp = -1;
-  if (atomic_add(free_var_cur, 0) < free_var_cnt) {
-    int p_idx = atomic_add(free_var_cur, 1);
-    if (p_idx < free_var_cnt) {
-      fp = free_var_pool[p_idx];
-    }
-  }
-  if (fp < 0) {
-    int raw = atomic_add(var_alloc_ptr, FRAME_SIZE);
-    fp = ((raw + FRAME_SIZE - 1) / FRAME_SIZE) * FRAME_SIZE;
-    if (fp + FRAME_SIZE >= max_vars) return -1;
-  }
-  atomic_xchg(&frame_mark[fp / FRAME_SIZE], 1);
-  return fp;
-}
-
 // ---------------------------------------------------------------------
-// Micro operation executor
+// Main VM Execution Kernel (1 step per work-item)
 // ---------------------------------------------------------------------
 __kernel void vm_step_micro(
-    // context array & pool
     const int                    step,
     __global int*       restrict ctx_state,
     __global int*       restrict ctx_pc,
-    __global int*       restrict ctx_fp,
     __global int*       restrict ctx_susp_flag,
     __global int*       restrict ctx_tpl_base,
     __global const int* restrict free_ctx_pool,
@@ -147,28 +149,10 @@ __kernel void vm_step_micro(
     const int                    free_ctx_cnt,
     __global int*       restrict ctx_alloc_ptr,
     const int                    max_ctx,
-
-    // term array & pool
-    __global int*       restrict term_tag,
-    __global int*       restrict term_val,
-    __global int*       restrict term_arity,
-    __global int*       restrict term_arg0,
-    __global int*       restrict term_arg1,
-    __global int*       restrict term_arg2,
-    __global int*       restrict term_arg3,
+    __global int*       restrict heap,
     __global int*       restrict heap_alloc_ptr,
     const int                    max_heap,
-
-    // variable array & pool
-    __global int*       restrict env_bind,
-    __global int*       restrict var_to_node,
-    __global const int* restrict free_var_pool,
-    __global int*       restrict free_var_cur,
-    const int                    free_var_cnt,
-    __global int*       restrict var_alloc_ptr,
-    const int                    max_vars,
-
-    // micro operation table (Read-Only)
+    __global int*       restrict reg_file,
     __global const int* restrict inst_op,
     __global const int* restrict inst_a0,
     __global const int* restrict inst_a1,
@@ -176,18 +160,21 @@ __kernel void vm_step_micro(
     __global const int* restrict inst_ok,
     __global const int* restrict inst_fail,
     __global const int* restrict arg_tpl_pool,
-
-    // global flags
+    __global const int* restrict const_pool,
     __global int*       restrict status_flag,
-    __global int*       restrict active_flag,
-    __global int*       restrict frame_mark) {
+    __global int*       restrict active_flag) {
+#define READ_REG(idx)        atomic_add(&reg_file[idx], 0)
+#define WRITE_REG(idx, val)  atomic_xchg(&reg_file[idx], (val))
+
+#define READ_HEAP(idx)       atomic_add(&heap[idx], 0)
+#define WRITE_HEAP(idx, val) atomic_xchg(&heap[idx], (val))
   int i = get_global_id(0);
   if (i >= max_ctx) return;
 
   int state = atomic_add(&ctx_state[i], 0);
   if (state == STATE_FREE) return;
 
-  if (atomic_add(status_flag, 0) < 0) {  // FAIL & ERRORs
+  if (atomic_add(status_flag, 0) < 0) {
     atomic_xchg(&ctx_state[i], STATE_FREE);
     return;
   }
@@ -203,79 +190,82 @@ __kernel void vm_step_micro(
     state = STATE_READY;
   }
 
-  int pc   = atomic_add(&ctx_pc[i], 0);
-  int fp   = atomic_add(&ctx_fp[i], 0);
-  if (pc < 0 || fp < 0 || fp + FRAME_SIZE > max_vars) return;
-  int op   = inst_op[pc];
-  int a0   = inst_a0[pc];
-  int a1   = inst_a1[pc];
-  int out  = inst_out[pc];
-  int ok   = inst_ok[pc];
-  int fail = inst_fail[pc];
+  const int pc = atomic_add(&ctx_pc[i], 0);
+  if (pc < 0) return;
+
+  const int reg_base = i * FRAME_SIZE;
+
+  const int op   = inst_op[pc];
+  const int a0   = inst_a0[pc];
+  const int a1   = inst_a1[pc];
+  const int out  = inst_out[pc];
+  const int ok   = inst_ok[pc];
+  const int fail = inst_fail[pc];
 
   int next_pc = PC_DONE;
 
   // -----------------------------------------------------------------
-  // 1. frame operations, control operations
+  // 1. Control & Register Setup
   // -----------------------------------------------------------------
   if (op == OP_ENTER) {
-    int num_vars = a0;
-    int arity    = a1;
-    int tpl_base = ctx_tpl_base[i];
+    const int num_vars = a0;
+    const int arity    = a1;
+    const int tpl_base = ctx_tpl_base[i];
 
     if (num_vars > FRAME_SIZE) {
-      *status_flag = PC_ERROR_NO_VARS;
-      atomic_xchg(&ctx_state[i], STATE_FREE);
-      return;
-    }
-    int new_fp = alloc_frame(
-        free_var_pool, free_var_cur, free_var_cnt, var_to_node, var_alloc_ptr,
-        frame_mark, max_vars);
-    if (new_fp < 0) {
-      *status_flag = PC_ERROR_NO_VARS;
+      atomic_min(status_flag, PC_ERROR_NO_VARS);
       atomic_xchg(&ctx_state[i], STATE_FREE);
       return;
     }
 
+    // Apply argument template into temporary buffer to avoid overwrite collisions
+    int tmp_args[FRAME_SIZE];
     for (int a = 0; a < arity; ++a) {
-      int val = (tpl_base >= 0 && arg_tpl_pool[tpl_base + a] >= 0)
-          ? atomic_add(&var_to_node[fp + arg_tpl_pool[tpl_base + a]], 0)
-          : (tpl_base >= 0 ? (-arg_tpl_pool[tpl_base + a] - 1) : atomic_add(&var_to_node[fp + a], 0));
-      atomic_xchg(&var_to_node[new_fp + a], val);
+      if (tpl_base >= 0) {
+        int spec = arg_tpl_pool[tpl_base + a];
+        tmp_args[a] = (spec >= 0) ? READ_REG(reg_base + spec)
+            : const_pool[-spec - 1];
+      } else {
+        tmp_args[a] = READ_REG(reg_base + a);
+      }
+    }
+    for (int a = 0; a < arity; ++a) {
+      WRITE_REG(reg_base + a, tmp_args[a]);
     }
 
+    // Allocate 1-word unbound variable cells on Unified Heap for local variables
     for (int v = arity; v < num_vars; ++v) {
-      int g_var_id = new_fp + v;
-      atomic_xchg(&env_bind[g_var_id], -1);
-      int h_node = alloc_heap(heap_alloc_ptr, max_heap);
-      if (h_node < 0) {
-        *status_flag = PC_ERROR_NO_HEAP;
+      const int ptr = alloc_heap_words(heap_alloc_ptr, 1, max_heap);
+      if (ptr < 0) {
+        atomic_min(status_flag, PC_ERROR_NO_HEAP);
         atomic_xchg(&ctx_state[i], STATE_FREE);
         return;
       }
-      term_tag[h_node]   = TAG_VAR;
-      term_val[h_node]   = g_var_id;
-      term_arity[h_node] = 0;
-      atomic_xchg(&var_to_node[g_var_id], h_node);
+      WRITE_HEAP(ptr, MAKE_UNBOUND(ptr));
+      WRITE_REG(reg_base + v, MAKE_REF(ptr));
     }
     for (int v = num_vars; v < FRAME_SIZE; ++v) {
-      atomic_xchg(&var_to_node[new_fp + v], -1);
+      WRITE_REG(reg_base + v, MAKE_ATOM(FID_NIL));
     }
-    atomic_xchg(&ctx_fp[i], new_fp);
+
     ctx_tpl_base[i] = -1;
     next_pc         = ok;
   }
   else if (op == OP_SPAWN) {
-    int child = alloc_ctx(free_ctx_pool, free_ctx_cur, free_ctx_cnt, ctx_alloc_ptr, max_ctx);
+    const int child = alloc_ctx(
+        free_ctx_pool, free_ctx_cur, free_ctx_cnt, ctx_alloc_ptr, max_ctx);
     if (child < 0) {
-      *status_flag = PC_ERROR_NO_CTX;
+      atomic_min(status_flag, PC_ERROR_NO_CTX);
       atomic_xchg(&ctx_state[i], STATE_FREE);
       return;
     }
+    const int child_base = child * FRAME_SIZE;
+    for (int r = 0; r < FRAME_SIZE; ++r) {
+      WRITE_REG(child_base + r, READ_REG(reg_base + r));
+    }
     atomic_xchg(&ctx_pc[child], a0);
-    atomic_xchg(&ctx_fp[child], fp);
-    atomic_xchg(&ctx_tpl_base[child], out);
-    atomic_xchg(&ctx_susp_flag[child], 0);
+    ctx_tpl_base[child]  = out;
+    ctx_susp_flag[child] = 0;
     atomic_xchg(&ctx_state[child], STATE_SPAWNED);
     next_pc = ok;
   }
@@ -292,262 +282,267 @@ __kernel void vm_step_micro(
       atomic_or(active_flag, 1);
       return;
     } else {
-      if (ok >= 0) {
-        next_pc = ok;
-      } else {
-        next_pc = PC_FAIL;
-        DEBUG_FAIL;
-      }
+      next_pc = (ok >= 0) ? ok : PC_FAIL;
     }
   }
 
   // -----------------------------------------------------------------
-  // 2. guard matching operations
+  // 2. Guard Matching & Arithmetic
   // -----------------------------------------------------------------
   else if (op == OP_MATCH_INT) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR) {
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_REF) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-      DEBUG_FAIL;
-    } else if (term_tag[u] == TAG_INT && term_val[u] == a1) {
+    } else if (GET_TAG(u) == TAG_INT && GET_VAL(u) == a1) {
       next_pc = ok;
     } else {
       next_pc = fail;
-      DEBUG_FAIL;
     }
   }
   else if (op == OP_MATCH_NIL) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR) {
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_REF) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-      DEBUG_FAIL;
-    } else if (term_tag[u] == TAG_STRUCT && term_val[u] == FID_NIL) {
+    } else if (GET_TAG(u) == TAG_ATOM && GET_VAL(u) == FID_NIL) {
       next_pc = ok;
     } else {
       next_pc = fail;
-      DEBUG_FAIL;
     }
   }
   else if (op == OP_MATCH_LIST) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR) {
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_REF) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-      DEBUG_FAIL;
-    } else if (term_tag[u] == TAG_STRUCT && term_val[u] == FID_CONS) {
-      if (a1 >= 0)  var_to_node[fp + a1]  = term_arg0[u];
-      if (out >= 0) var_to_node[fp + out] = term_arg1[u];
+    } else if (GET_TAG(u) == TAG_LIST) {
+      const int ptr = GET_VAL(u);
+      if (a1 >= 0)
+        WRITE_REG(reg_base + a1, READ_HEAP(ptr));
+      if (out >= 0)
+        WRITE_REG(reg_base + out, READ_HEAP(ptr + 1));
       next_pc = ok;
     } else {
       next_pc = fail;
-      DEBUG_FAIL;
-    }
-  }
-  else if (op == OP_CMP || op == OP_CMP_I) {
-    const int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    int v_tag;
-    int v_val;
-    if (op == OP_CMP_I) {
-      v_tag = TAG_INT;
-      v_val = a1;
-    } else {
-      const int v = deref(var_to_node[fp + a1],
-                          term_tag, term_val, env_bind);
-      v_tag = term_tag[v];
-      v_val = term_val[v];
-    }
-    if (term_tag[u] == TAG_VAR || v_tag == TAG_VAR) {
-      ctx_susp_flag[i] = 1;
-      next_pc = fail;
-      DEBUG_FAIL;
-    } else if (term_tag[u] == TAG_INT && v_tag == TAG_INT) {
-      const int x = term_val[u];
-      const int y = v_val;
-      bool cond = false;
-      if (out == 0) cond = (x <  y);
-      if (out == 1) cond = (x <= y);
-      if (out == 2) cond = (x >  y);
-      if (out == 3) cond = (x >= y);
-      if (out == 4) cond = (x == y);
-      if (out == 5) cond = (x != y);
-      if (cond) {
-        next_pc = ok;
-      } else {
-        next_pc = fail;
-        DEBUG_FAIL;
-      }
-    } else {
-      next_pc = fail;
-      DEBUG_FAIL;
     }
   }
   else if (op == OP_MATCH_STRUCT) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    if (term_tag[u] == TAG_VAR) {
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_REF) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-      DEBUG_FAIL;
-    } else if (term_tag[u] == TAG_STRUCT && term_val[u] == a1 && term_arity[u] == out) {
-      next_pc = ok;
+    } else if (GET_TAG(u) == TAG_STRUCT) {
+      const int ptr = GET_VAL(u);
+      const int hdr = READ_HEAP(ptr);
+      if (GET_HDR_FID(hdr) == a1 && GET_HDR_ARITY(hdr) == out) {
+        next_pc = ok;
+      } else {
+        next_pc = fail;
+      }
     } else {
       next_pc = fail;
-      DEBUG_FAIL;
     }
   }
   else if (op == OP_GET_ARG) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    int child = -1;
-    if (a1 == 0) child = term_arg0[u];
-    else if (a1 == 1) child = term_arg1[u];
-    else if (a1 == 2) child = term_arg2[u];
-    else if (a1 == 3) child = term_arg3[u];
-    if (out >= 0) var_to_node[fp + out] = child;
-    next_pc = ok;
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_STRUCT) {
+      const int ptr = GET_VAL(u);
+      WRITE_REG(reg_base + out, READ_HEAP(ptr + 1 + a1));
+      next_pc = ok;
+    } else if (GET_TAG(u) == TAG_LIST && a1 < 2) {
+      const int ptr = GET_VAL(u);
+      WRITE_REG(reg_base + out, READ_HEAP(ptr + a1));
+      next_pc = ok;
+    } else {
+      next_pc = fail;
+    }
+  }
+  else if (op == OP_CMP || op == OP_CMP_I) {
+    if (op == OP_CMP_I && !IS_INT29(a1)) {
+      next_pc = fail;
+    } else {
+      const int u = deref(READ_REG(reg_base + a0), heap);
+      const int v = (op == OP_CMP_I)
+          ? MAKE_INT(a1) : deref(READ_REG(reg_base + a1), heap);
+      if (GET_TAG(u) == TAG_REF || GET_TAG(v) == TAG_REF) {
+        ctx_susp_flag[i] = 1;
+        next_pc = fail;
+      } else if (GET_TAG(u) == TAG_INT && GET_TAG(v) == TAG_INT) {
+        const int x = GET_VAL(u);
+        const int y = GET_VAL(v);
+        bool cond = false;
+        if (out == CMP_LT) cond = (x <  y);
+        if (out == CMP_LE) cond = (x <= y);
+        if (out == CMP_GT) cond = (x >  y);
+        if (out == CMP_GE) cond = (x >= y);
+        if (out == CMP_EQ) cond = (x == y);
+        if (out == CMP_NE) cond = (x != y);
+        next_pc = cond ? ok : fail;
+      } else {
+        next_pc = fail;
+      }
+    }
   }
   // -----------------------------------------------------------------
-  // 3. body operations
+  // 3. Term Construction & Unification
   // -----------------------------------------------------------------
-  else if (op == OP_PUT_INT) {
-    int h_node = alloc_heap(heap_alloc_ptr, max_heap);
-    if (h_node < 0) {
-      *status_flag = PC_ERROR_NO_HEAP;
+  else if (op == OP_PUT_VAR) {
+    int ptr = alloc_heap_words(heap_alloc_ptr, 1, max_heap);
+    if (ptr < 0) {
+      atomic_min(status_flag, PC_ERROR_NO_HEAP);
       atomic_xchg(&ctx_state[i], STATE_FREE);
       return;
     }
-    term_tag[h_node]   = TAG_INT;
-    term_val[h_node]   = a0;
-    term_arity[h_node] = 0;
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-    var_to_node[fp + out] = h_node;
+    WRITE_HEAP(ptr, MAKE_UNBOUND(ptr));
+    WRITE_REG(reg_base + out, MAKE_REF(ptr));
     next_pc = ok;
   }
+  else if (op == OP_PUT_INT) {
+    if (!IS_INT29(a0)) {
+      next_pc = fail;
+    } else {
+      WRITE_REG(reg_base + out, MAKE_INT(a0));
+      next_pc = ok;
+    }
+  }
   else if (op == OP_PUT_NIL) {
-    var_to_node[fp + out] = 0;
+    WRITE_REG(reg_base + out, MAKE_ATOM(FID_NIL));
     next_pc = ok;
   }
   else if (op == OP_MAKE_LIST) {
-    int h_node = alloc_heap(heap_alloc_ptr, max_heap);
-    if (h_node < 0) {
-      *status_flag = PC_ERROR_NO_HEAP;
+    const int ptr = alloc_heap_words(heap_alloc_ptr, 2, max_heap);
+    if (ptr < 0) {
+      atomic_min(status_flag, PC_ERROR_NO_HEAP);
       atomic_xchg(&ctx_state[i], STATE_FREE);
       return;
     }
-    term_tag[h_node]   = TAG_STRUCT;
-    term_val[h_node]   = FID_CONS;
-    term_arity[h_node] = 2;
-    term_arg0[h_node]  = var_to_node[fp + a0];
-    term_arg1[h_node]  = var_to_node[fp + a1];
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-    var_to_node[fp + out] = h_node;
+    WRITE_HEAP(ptr,     READ_REG(reg_base + a0));
+    WRITE_HEAP(ptr + 1, READ_REG(reg_base + a1));
+    WRITE_REG(reg_base + out, MAKE_LIST(ptr));
     next_pc = ok;
   }
   else if (op == OP_MAKE_STRUCT) {
-    int h_node = alloc_heap(heap_alloc_ptr, max_heap);
-    if (h_node < 0) {
-      *status_flag = PC_ERROR_NO_HEAP;
-      atomic_xchg(&ctx_state[i], STATE_FREE);
-      return;
+    const int arity = a1;
+    if (arity == 0) {
+      WRITE_REG(reg_base + out, MAKE_ATOM(a0));
+      next_pc = ok;
+    } else {
+      const int ptr = alloc_heap_words(heap_alloc_ptr, 1 + arity, max_heap);
+      if (ptr < 0) {
+        atomic_min(status_flag, PC_ERROR_NO_HEAP);
+        atomic_xchg(&ctx_state[i], STATE_FREE);
+        return;
+      }
+      WRITE_HEAP(ptr, MAKE_STRUCT_HDR(a0, arity));
+      for (int k = 0; k < arity; ++k) {
+        WRITE_HEAP(ptr + 1 + k, MAKE_ATOM(FID_NIL));
+      }
+      WRITE_REG(reg_base + out, MAKE_STRUCT(ptr));
+      next_pc = ok;
     }
-    term_tag[h_node]   = TAG_STRUCT;
-    term_val[h_node]   = a0;
-    term_arity[h_node] = a1;
-    term_arg0[h_node]  = -1;
-    term_arg1[h_node]  = -1;
-    term_arg2[h_node]  = -1;
-    term_arg3[h_node]  = -1;
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-    var_to_node[fp + out] = h_node;
-    next_pc = ok;
   }
   else if (op == OP_SET_ARG) {
-    int h_node   = var_to_node[fp + a0];
-    int val_node = var_to_node[fp + out];
-    if (a1 == 0) term_arg0[h_node] = val_node;
-    else if (a1 == 1) term_arg1[h_node] = val_node;
-    else if (a1 == 2) term_arg2[h_node] = val_node;
-    else if (a1 == 3) term_arg3[h_node] = val_node;
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-    next_pc = ok;
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    if (GET_TAG(u) == TAG_STRUCT) {
+      const int ptr = GET_VAL(u);
+      WRITE_HEAP(ptr + 1 + a1, READ_REG(reg_base + out));
+      next_pc = ok;
+    } else {
+      next_pc = fail;
+    }
   }
-  else if (op == OP_UNIFY) {
-    int u = deref(var_to_node[fp + a0], term_tag, term_val, env_bind);
-    int v = deref(var_to_node[fp + a1], term_tag, term_val, env_bind);
+  else if (op == OP_UNIFY || op == OP_UNIFY_NODE) {
+    const int u = deref(READ_REG(reg_base + a0), heap);
+    const int v = deref(READ_REG(reg_base + a1), heap);
     if (u == v) {
       next_pc = ok;
     } else {
-      int tu = term_tag[u];
-      int tv = term_tag[v];
-      if (tu == TAG_VAR || tv == TAG_VAR) {
-        if (tu == TAG_VAR && tv == TAG_VAR && term_val[u] == term_val[v]) {
-          next_pc = ok;
+      const int tu = GET_TAG(u);
+      const int tv = GET_TAG(v);
+      if (tu == TAG_REF || tv == TAG_REF) {
+        if (tu == TAG_REF && tv == TAG_REF) {
+          // Enforce acyclic binding: higher heap ptr -> lower heap ptr
+          const int pu = GET_VAL(u);
+          const int pv = GET_VAL(v);
+          const int from_ptr = (pu > pv) ? pu : pv;
+          const int to_word  = (pu > pv) ? v : u;
+          const int exp_word = MAKE_UNBOUND(from_ptr);
+          const int prev = atomic_cmpxchg(&heap[from_ptr], exp_word, to_word);
+          if (prev == exp_word) {
+            next_pc = ok;
+          } else {
+            atomic_or(active_flag, 1);
+            return;
+          }
         } else {
-          int var_node = (tu == TAG_VAR && (tv != TAG_VAR || term_val[u] > term_val[v])) ? u : v;
-          int val_node = (var_node == u) ? v : u;
-          int var_id   = term_val[var_node];
-          int prev = atomic_cmpxchg(&env_bind[var_id], -1, val_node);
-          if (prev == -1) {
+          const int var_word = (tu == TAG_REF) ? u : v;
+          const int val_word = (tu == TAG_REF) ? v : u;
+          const int ptr      = GET_VAL(var_word);
+          const int exp_word = MAKE_UNBOUND(ptr);
+          const int prev     = atomic_cmpxchg(&heap[ptr], exp_word, val_word);
+          if (prev == var_word) {
             next_pc = ok;
           } else {
             atomic_or(active_flag, 1);
             return;
           }
         }
-      } else if (tu == TAG_INT && tv == TAG_INT) {
-        next_pc = (term_val[u] == term_val[v]) ? ok : fail;
-      } else if (tu == TAG_STRUCT && tv == TAG_STRUCT &&
-                 term_val[u] == term_val[v] && term_arity[u] == term_arity[v]) {
-        int ar = term_arity[u];
-        if (ar == 0) {
-          next_pc = ok;
+      } else if (tu == TAG_LIST && tv == TAG_LIST) {
+        const int pu = GET_VAL(u);
+        const int pv = GET_VAL(v);
+        const int c_sub = alloc_ctx(
+            free_ctx_pool, free_ctx_cur, free_ctx_cnt, ctx_alloc_ptr, max_ctx);
+        if (c_sub < 0) {
+          atomic_min(status_flag, PC_ERROR_NO_CTX);
+          atomic_xchg(&ctx_state[i], STATE_FREE);
+          return;
+        }
+        const int sub_base = c_sub * FRAME_SIZE;
+        WRITE_REG(sub_base,     READ_HEAP(pu));
+        WRITE_REG(sub_base + 1, READ_HEAP(pv));
+        atomic_xchg(&ctx_pc[c_sub], 1);
+        ctx_tpl_base[c_sub]  = -1;
+        ctx_susp_flag[c_sub] = 0;
+        atomic_xchg(&ctx_state[c_sub], STATE_SPAWNED);
+        WRITE_REG(reg_base,     READ_HEAP(pu + 1));
+        WRITE_REG(reg_base + 1, READ_HEAP(pv + 1));
+        atomic_xchg(&ctx_pc[i], 1);
+        atomic_or(active_flag, 1);
+        return;
+      } else if (tu == TAG_STRUCT && tv == TAG_STRUCT) {
+        const int pu = GET_VAL(u);
+        const int pv = GET_VAL(v);
+        const int hu = READ_HEAP(pu);
+        const int hv = READ_HEAP(pv);
+        if (hu != hv) {
+          next_pc = fail;
         } else {
-          int args_u[4];
-          args_u[0] = term_arg0[u]; args_u[1] = term_arg1[u];
-          args_u[2] = term_arg2[u]; args_u[3] = term_arg3[u];
-          int args_v[4];
-          args_v[0] = term_arg0[v]; args_v[1] = term_arg1[v];
-          args_v[2] = term_arg2[v]; args_v[3] = term_arg3[v];
+          const int ar = GET_HDR_ARITY(hu);
           for (int k = 0; k < ar - 1; ++k) {
-            int c_sub = alloc_ctx(free_ctx_pool, free_ctx_cur, free_ctx_cnt, ctx_alloc_ptr, max_ctx);
-            int f_sub = alloc_frame(
-                free_var_pool, free_var_cur, free_var_cnt, var_to_node, var_alloc_ptr,
-                frame_mark, max_vars);
+            const int c_sub = alloc_ctx(
+                free_ctx_pool, free_ctx_cur, free_ctx_cnt, ctx_alloc_ptr, max_ctx);
             if (c_sub < 0) {
-              *status_flag = PC_ERROR_NO_CTX;
+              atomic_min(status_flag, PC_ERROR_NO_CTX);
               atomic_xchg(&ctx_state[i], STATE_FREE);
               return;
             }
-            if (f_sub < 0) {
-              *status_flag = PC_ERROR_NO_VARS;
-              atomic_xchg(&ctx_state[i], STATE_FREE);
-              return;
-            }
-            atomic_xchg(&var_to_node[f_sub], args_u[k]);
-            atomic_xchg(&var_to_node[f_sub + 1], args_v[k]);
+            int sub_base = c_sub * FRAME_SIZE;
+            WRITE_REG(sub_base,     READ_HEAP(pu + 1 + k));
+            WRITE_REG(sub_base + 1, READ_HEAP(pv + 1 + k));
             atomic_xchg(&ctx_pc[c_sub], 1);
-            atomic_xchg(&ctx_fp[c_sub], f_sub);
-            atomic_xchg(&ctx_tpl_base[c_sub], -1);
-            atomic_xchg(&ctx_susp_flag[c_sub], 0);
+            ctx_tpl_base[c_sub]  = -1;
+            ctx_susp_flag[c_sub] = 0;
             atomic_xchg(&ctx_state[c_sub], STATE_SPAWNED);
           }
-          int f_last = alloc_frame(
-              free_var_pool, free_var_cur, free_var_cnt, var_to_node, var_alloc_ptr,
-              frame_mark, max_vars);
-          if (f_last < 0) {
-            *status_flag = PC_ERROR_NO_VARS;
-            atomic_xchg(&ctx_state[i], STATE_FREE);
-            return;
-          }
-          atomic_xchg(&var_to_node[f_last], args_u[ar - 1]);
-          atomic_xchg(&var_to_node[f_last + 1], args_v[ar - 1]);
-          atomic_xchg(&ctx_fp[i], f_last);
+          WRITE_REG(reg_base,     READ_HEAP(pu + ar));
+          WRITE_REG(reg_base + 1, READ_HEAP(pv + ar));
+          atomic_xchg(&ctx_pc[i], 1);
           atomic_or(active_flag, 1);
           return;
         }
       } else {
         next_pc = fail;
-        DEBUG_FAIL;
       }
     }
   }
@@ -556,80 +551,61 @@ __kernel void vm_step_micro(
            op == OP_MUL || op == OP_MUL_I ||
            op == OP_DIV || op == OP_DIV_I ||
            op == OP_MOD || op == OP_MOD_I) {
-    const int u = deref(var_to_node[fp + a0],
-                        term_tag, term_val, env_bind);
-    int v_tag;
-    int v_val;
-    if (op == OP_ADD_I || op == OP_SUB_I || op == OP_MUL_I ||
-        op == OP_DIV_I || op == OP_MOD_I) {
-      v_tag = TAG_INT;
-      v_val = a1;
-    } else {
-      const int v = deref(var_to_node[fp + a1],
-                          term_tag, term_val, env_bind);
-      v_tag = term_tag[v];
-      v_val = term_val[v];
-    }
-    if (term_tag[u] == TAG_VAR || v_tag == TAG_VAR) {
-      atomic_xchg(&ctx_state[i], STATE_SUSPEND);
-      atomic_or(active_flag, 1);
-      return;
-    }
-    if (term_tag[u] != TAG_INT || v_tag != TAG_INT) {
+    const int is_imm =
+        (op == OP_ADD_I || op == OP_SUB_I || op == OP_MUL_I ||
+         op == OP_DIV_I || op == OP_MOD_I);
+    if (is_imm && !IS_INT29(a1)) {
       next_pc = fail;
-      DEBUG_FAIL;
-    } else if ((op == OP_DIV || op == OP_DIV_I ||
-                op == OP_MOD || op == OP_MOD_I) &&
-               v_val == 0) {
-      next_pc = fail;
-      DEBUG_FAIL;
     } else {
-      const int x = term_val[u];
-      const int y = v_val;
-      int res = 0;
-      if (op == OP_ADD || op == OP_ADD_I) res = x + y;
-      else if (op == OP_SUB || op == OP_SUB_I) res = x - y;
-      else if (op == OP_MUL || op == OP_MUL_I) res = x * y;
-      else if (op == OP_DIV || op == OP_DIV_I) res = x / y;
-      else if (op == OP_MOD || op == OP_MOD_I) res = x % y;
-      const int res_node = alloc_heap(heap_alloc_ptr, max_heap);
-      if (res_node < 0) {
-        *status_flag = PC_ERROR_NO_HEAP;
-        atomic_xchg(&ctx_state[i], STATE_FREE);
+      const int u = deref(READ_REG(reg_base + a0), heap);
+      const int v =
+          is_imm ? MAKE_INT(a1) : deref(READ_REG(reg_base + a1), heap);
+      if (GET_TAG(u) == TAG_REF || GET_TAG(v) == TAG_REF) {
+        atomic_xchg(&ctx_state[i], STATE_SUSPEND);
+        atomic_or(active_flag, 1);
         return;
       }
-      term_tag[res_node]   = TAG_INT;
-      term_val[res_node]   = res;
-      term_arity[res_node] = 0;
-      mem_fence(CLK_GLOBAL_MEM_FENCE);
-      const int dst_node = deref(var_to_node[fp + out],
-                                 term_tag, term_val, env_bind);
-      if (term_tag[dst_node] == TAG_VAR) {
-        const int var_id = term_val[dst_node];
-        const int prev = atomic_cmpxchg(&env_bind[var_id], -1, res_node);
-        if (prev == -1) {
-          next_pc = ok;
+      if (GET_TAG(u) != TAG_INT || GET_TAG(v) != TAG_INT) {
+        next_pc = fail;
+      } else {
+        const int x = GET_VAL(u);
+        const int y = GET_VAL(v);
+        if ((op == OP_DIV || op == OP_DIV_I ||
+             op == OP_MOD || op == OP_MOD_I) && y == 0) {
+          next_pc = fail;
         } else {
-          const int bound_u = deref(prev, term_tag, term_val, env_bind);
-          if (term_tag[bound_u] == TAG_INT && term_val[bound_u] == res) {
-            next_pc = ok;
-          } else {
+          long res = 0L;
+          if (op == OP_ADD || op == OP_ADD_I) res = x + y;
+          else if (op == OP_SUB || op == OP_SUB_I) res = x - y;
+          else if (op == OP_MUL || op == OP_MUL_I) res = ((long)x) * y;
+          else if (op == OP_DIV || op == OP_DIV_I) res = x / y;
+          else if (op == OP_MOD || op == OP_MOD_I) res = x % y;
+          if (!IS_INT29(res)) {
             next_pc = fail;
-            DEBUG_FAIL;
+          } else {
+            const int res_word = MAKE_INT((int)res);
+            const int dst = deref(READ_REG(reg_base + out), heap);
+            if (GET_TAG(dst) == TAG_REF) {
+              const int ptr  = GET_VAL(dst);
+              const int exp_word = MAKE_UNBOUND(ptr);
+              const int prev = atomic_cmpxchg(&heap[ptr], exp_word, res_word);
+              if (prev == exp_word) {
+                next_pc = ok;
+              } else {
+                const int bound = deref(prev, heap);
+                next_pc = (bound == res_word) ? ok : fail;
+              }
+            } else {
+              next_pc = (dst == res_word) ? ok : fail;
+            }
           }
         }
-      } else if (term_tag[dst_node] == TAG_INT && term_val[dst_node] == res) {
-        next_pc = ok;
-      } else {
-        next_pc = fail;
-        DEBUG_FAIL;
       }
     }
   }
   // -----------------------------------------------------------------
   // 4. State Transition
   // -----------------------------------------------------------------
-
   if (next_pc == PC_DONE) {
     atomic_xchg(&ctx_state[i], STATE_FREE);
   } else if (next_pc == PC_FAIL) {
@@ -637,235 +613,149 @@ __kernel void vm_step_micro(
       status_flag[1] = i;
       status_flag[2] = pc;
       status_flag[3] = op;
-      status_flag[4] = var_to_node[fp + a0];
-      status_flag[5] = var_to_node[fp + a1];
-      status_flag[6] = var_to_node[fp + out];
-      status_flag[7] = fp;
+      status_flag[4] = deref(READ_REG(reg_base + a0), heap);
+      status_flag[5] = deref(READ_REG(reg_base + a1), heap);
+      status_flag[6] = deref(READ_REG(reg_base + out), heap);
     }
-    *status_flag = PC_FAIL;
+    // atomic_min(status_flag, PC_FAIL);
     atomic_xchg(&ctx_state[i], STATE_FREE);
   } else {
     atomic_xchg(&ctx_pc[i], next_pc);
     atomic_or(active_flag, 1);
   }
 }
+
 // =====================================================================
-// Copy GC
+// Cheney's Copying GC for Unified Heap
 // =====================================================================
-inline int gc_forward_cell(
-    const int old_index,
-    const int init_heap_len,
-    __global int* old_term_tag,
-    __global int* old_term_val,
-    __global int* old_term_arity,
-    __global int* old_term_arg0,
-    __global int* old_term_arg1,
-    __global int* old_term_arg2,
-    __global int* old_term_arg3,
-    __global int* new_term_tag,
-    __global int* new_term_val,
-    __global int* new_term_arity,
-    __global int* new_term_arg0,
-    __global int* new_term_arg1,
-    __global int* new_term_arg2,
-    __global int* new_term_arg3,
-    int* to_ptr,
-    const int max_heap) {
-  if (old_index < init_heap_len || old_index >= max_heap) {
-    return old_index;
+inline int gc_forward_word(int word,
+                           __global int* restrict old_heap,
+                           __global int* restrict new_heap,
+                           volatile int*          to_ptr,
+                           const int              max_heap) {
+  // Path-compress bound variable chains directly on old_heap before copying
+  int steps = 0;
+  while (GET_TAG(word) == TAG_REF && steps < 65536) {
+    const int ptr = GET_VAL(word);
+    if (ptr < 0 || ptr >= max_heap) break;
+    const int cell = old_heap[ptr];
+    if (GET_TAG(cell) == TAG_UNBOUND || GET_TAG(cell) == TAG_FORWARDED) break;
+    word = cell;
+    steps++;
   }
-  if (old_term_tag[old_index] == TAG_FORWARDED) {
-    return old_term_val[old_index];
+  const int tag = GET_TAG(word);
+  if (tag != TAG_REF && tag != TAG_LIST && tag != TAG_STRUCT) {
+    return word; // TAG_INT, TAG_ATOM are immediate
   }
-  const int new_index = *to_ptr;
-  ++(*to_ptr);
-
-  new_term_tag[new_index]   = old_term_tag[old_index];
-  new_term_val[new_index]   = old_term_val[old_index];
-  new_term_arity[new_index] = old_term_arity[old_index];
-  new_term_arg0[new_index]  = old_term_arg0[old_index];
-  new_term_arg1[new_index]  = old_term_arg1[old_index];
-  new_term_arg2[new_index]  = old_term_arg2[old_index];
-  new_term_arg3[new_index]  = old_term_arg3[old_index];
-
-  old_term_tag[old_index] = TAG_FORWARDED;
-  old_term_val[old_index] = new_index;
-
-  return new_index;
+  const int old_ptr = GET_VAL(word);
+  if (old_ptr < 0 || old_ptr >= max_heap) return word;
+  const int first_word = old_heap[old_ptr];
+  if (GET_TAG(first_word) == TAG_FORWARDED) {
+    const int fwd_ptr = GET_VAL(first_word);
+    if (tag == TAG_REF)  return MAKE_REF(fwd_ptr);
+    if (tag == TAG_LIST) return MAKE_LIST(fwd_ptr);
+    return MAKE_STRUCT(fwd_ptr);
+  }
+  const int new_ptr = *to_ptr;
+  if (tag == TAG_REF) {
+    // Unbound variable cell (1 word, self-referential in new_heap)
+    if (new_ptr + 1 > max_heap) return word;
+    *to_ptr = new_ptr + 1;
+    new_heap[new_ptr] = MAKE_UNBOUND(new_ptr);
+    old_heap[old_ptr] = MAKE_FWD(new_ptr);
+    return MAKE_REF(new_ptr);
+  } else if (tag == TAG_LIST) {
+    // List cell (2 words: [Head, Tail])
+    if (new_ptr + 2 > max_heap) return word;
+    *to_ptr = new_ptr + 2;
+    new_heap[new_ptr]     = old_heap[old_ptr];
+    new_heap[new_ptr + 1] = old_heap[old_ptr + 1];
+    old_heap[old_ptr]     = MAKE_FWD(new_ptr);
+    return MAKE_LIST(new_ptr);
+  } else {
+    // Struct cell (1 + arity words: [Header(TAG_HDR), arg0..])
+    const int n_words = 1 + GET_HDR_ARITY(first_word);
+    if (new_ptr + n_words > max_heap) return word;
+    *to_ptr = new_ptr + n_words;
+    for (int k = 0; k < n_words; ++k) {
+      new_heap[new_ptr + k] = old_heap[old_ptr + k];
+    }
+    old_heap[old_ptr] = MAKE_FWD(new_ptr);
+    return MAKE_STRUCT(new_ptr);
+  }
 }
 
 __kernel void copy_gc(
-    const int init_heap_len,
-    const int num_query_vars,
-    __global int* query_var_nodes,
-    const int ctx_used,
-    __global const int* ctx_state,
-    __global const int* ctx_fp,
-    __global const int* ctx_nvars,
-    __global int* var_to_node,
-    __global int* frame_mark,
-    __global int* env_bind,
-    const int max_heap,
-    __global int* old_term_tag,
-    __global int* old_term_val,
-    __global int* old_term_arity,
-    __global int* old_term_arg0,
-    __global int* old_term_arg1,
-    __global int* old_term_arg2,
-    __global int* old_term_arg3,
-    __global int* new_term_tag,
-    __global int* new_term_val,
-    __global int* new_term_arity,
-    __global int* new_term_arg0,
-    __global int* new_term_arg1,
-    __global int* new_term_arg2,
-    __global int* new_term_arg3,
-    __global int* heap_alloc_ptr) {
-  if (get_global_id(0) != 0) {
-    return;
-  }
-  volatile int to_ptr = init_heap_len;
-
+    const int              num_query_vars,
+    __global int* restrict query_var_words,
+    const int              ctx_used,
+    __global int* restrict ctx_state,
+    __global int* restrict reg_file,
+    __global int* restrict old_heap,
+    __global int* restrict new_heap,
+    __global int* restrict heap_alloc_ptr,
+    const int              max_heap) {
+  if (get_global_id(0) != 0) return;
+  volatile int to_ptr = 0;
+  // 1. Roots: Query variables
   for (int q = 0; q < num_query_vars; ++q) {
-    query_var_nodes[q] = gc_forward_cell(
-        query_var_nodes[q], init_heap_len,
-        old_term_tag, old_term_val, old_term_arity,
-        old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-        new_term_tag, new_term_val, new_term_arity,
-        new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-        &to_ptr, max_heap);
+    query_var_words[q] = gc_forward_word(
+        query_var_words[q],
+        old_heap, new_heap, &to_ptr, max_heap);
   }
-
+  // 2. Roots: Active contexts' private register frames
   for (int c = 0; c < ctx_used; ++c) {
     if (atomic_add(&ctx_state[c], 0) != STATE_FREE) {
-      const int fp = atomic_add(&ctx_fp[c], 0);
-      if (fp >= 0) {
-        const int f_idx = fp / FRAME_SIZE;
-        // 同じ fp を共有する別コンテキスト（OP_SPAWN 直後など）で既に更新済みなら二重転送しない！
-        if (frame_mark[f_idx] == 2) {
-          continue;
-        }
-        frame_mark[f_idx] = 2;
-        const int nvars = ctx_nvars[c];
-        for (int r = 0; r < nvars; ++r) {
-          var_to_node[fp + r] = gc_forward_cell(
-              var_to_node[fp + r], init_heap_len,
-              old_term_tag, old_term_val, old_term_arity,
-              old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-              new_term_tag, new_term_val, new_term_arity,
-              new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-              &to_ptr, max_heap);
-        }
+      int base = c * FRAME_SIZE;
+      for (int r = 0; r < FRAME_SIZE; ++r) {
+        reg_file[base + r] = gc_forward_word(
+            reg_file[base + r],
+            old_heap, new_heap, &to_ptr, max_heap);
       }
     }
   }
-
+  // 3. Cheney Scan Loop over new_heap
   int scan_ptr = 0;
   while (scan_ptr < to_ptr) {
-    const int tag = new_term_tag[scan_ptr];
-    if (tag == TAG_VAR) {
-      const int var_id = new_term_val[scan_ptr];
-      if (var_id >= 0) {
-        frame_mark[var_id / FRAME_SIZE] = 2;
-        const int bound = env_bind[var_id];
-        if (bound >= 0) {
-          const int new_bound = gc_forward_cell(
-              bound, init_heap_len,
-              old_term_tag, old_term_val, old_term_arity,
-              old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-              new_term_tag, new_term_val, new_term_arity,
-              new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-              &to_ptr, max_heap);
-          env_bind[var_id] = -new_bound - 2; // 0 --> -2, 1 --> -3
-        }
+    const int first = new_heap[scan_ptr];
+    if (GET_TAG(first) == TAG_HDR) {
+      // STRUCT object: [Header, arg0, ..., arg_{ar-1}]
+      const int ar = GET_HDR_ARITY(first);
+      for (int k = 0; k < ar; ++k) {
+        new_heap[scan_ptr + 1 + k] = gc_forward_word(
+            new_heap[scan_ptr + 1 + k],
+            old_heap, new_heap, &to_ptr, max_heap);
       }
-    } else if (tag == TAG_STRUCT) {
-      const int ar = new_term_arity[scan_ptr];
-      if (ar > 0)
-        new_term_arg0[scan_ptr] = gc_forward_cell(
-            new_term_arg0[scan_ptr], init_heap_len,
-            old_term_tag, old_term_val, old_term_arity,
-            old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-            new_term_tag, new_term_val, new_term_arity,
-            new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-            &to_ptr, max_heap);
-      if (ar > 1)
-        new_term_arg1[scan_ptr] = gc_forward_cell(
-            new_term_arg1[scan_ptr], init_heap_len,
-            old_term_tag, old_term_val, old_term_arity,
-            old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-            new_term_tag, new_term_val, new_term_arity,
-            new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-            &to_ptr, max_heap);
-      if (ar > 2)
-        new_term_arg2[scan_ptr] = gc_forward_cell(
-            new_term_arg2[scan_ptr], init_heap_len,
-            old_term_tag, old_term_val, old_term_arity,
-            old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-            new_term_tag, new_term_val, new_term_arity,
-            new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-            &to_ptr, max_heap);
-      if (ar > 3)
-        new_term_arg3[scan_ptr] = gc_forward_cell(
-            new_term_arg3[scan_ptr], init_heap_len,
-            old_term_tag, old_term_val, old_term_arity,
-            old_term_arg0, old_term_arg1, old_term_arg2, old_term_arg3,
-            new_term_tag, new_term_val, new_term_arity,
-            new_term_arg0, new_term_arg1, new_term_arg2, new_term_arg3,
-            &to_ptr, max_heap);
+      scan_ptr += (1 + ar);
+    } else if (GET_TAG(first) == TAG_UNBOUND) {
+      // Unbound REF cell (1 word)
+      scan_ptr += 1;
+    } else {
+      // LIST object: [Head, Tail] (2 words)
+      new_heap[scan_ptr]     =
+          gc_forward_word(new_heap[scan_ptr],
+                          old_heap, new_heap, &to_ptr, max_heap);
+      new_heap[scan_ptr + 1] =
+          gc_forward_word(new_heap[scan_ptr + 1],
+                          old_heap, new_heap, &to_ptr, max_heap);
+      scan_ptr += 2;
     }
-    ++scan_ptr;
   }
-
-  *heap_alloc_ptr = to_ptr;
+  *heap_alloc_ptr = (to_ptr > 0) ? to_ptr : 1;
 }
-
-__kernel void gc_repack_pools(
-    const int ctx_used,
-    __global const int* restrict ctx_state,
-    __global int*       restrict free_ctx_pool,
-    __global int*       restrict free_ctx_cnt,
-    const int init_frames,
-    const int total_frames,
-    __global int*       restrict frame_mark,
-    __global int*       restrict env_bind,
-    __global int*       restrict var_to_node,
-    __global int*       restrict free_var_pool,
-    __global int*       restrict free_var_cnt) {
+// =====================================================================
+// Reclaim Freed Contexts into free_ctx_pool
+// =====================================================================
+__kernel void gc_repack_contexts(
+    const int              ctx_used,
+    __global int* restrict ctx_state,
+    __global int* restrict free_ctx_pool,
+    __global int* restrict free_ctx_cnt) {
   const int i = get_global_id(0);
   if (i < ctx_used) {
     if (atomic_add(&ctx_state[i], 0) == STATE_FREE) {
-      const int pos = atomic_add(free_ctx_cnt, 1);
+      int pos = atomic_add(free_ctx_cnt, 1);
       free_ctx_pool[pos] = i;
-    }
-  }
-
-  if (i < init_frames) {
-    const int base = i * FRAME_SIZE;
-    for (int k = 0; k < FRAME_SIZE; ++k) {
-      const int b = env_bind[base + k];
-      if (b <= -2) {
-        env_bind[base + k] = -b - 2;  // -2 --> 0, -3 --> 1
-      }
-    }
-  }
-
-  if (i >= init_frames && i < total_frames) {
-    const int base = i * FRAME_SIZE;
-    const int m = frame_mark[i];
-    if (m > 0) {
-      frame_mark[i] = m - 1;
-      for (int k = 0; k < FRAME_SIZE; ++k) {
-        const int b = env_bind[base + k];
-        if (b < -1) env_bind[base + k] = -b - 2;  // -2 --> 0, -3 --> 1
-      }
-    } else if (m == 0) {
-      frame_mark[i] = -1;
-      for (int k = 0; k < FRAME_SIZE; ++k) {
-        env_bind[base + k] = -1;
-      }
-      const int pos = atomic_add(free_var_cnt, 1);
-      free_var_pool[pos] = base;
     }
   }
 }
