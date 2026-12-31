@@ -1,3 +1,4 @@
+import argparse
 import json
 import logging
 import os
@@ -237,11 +238,11 @@ def create_heap_space(
     return heap
 
 class GhcGpuServer:
-    def __init__(self, host="127.0.0.1", port=9999, kernel_path=None):
+    def __init__(self, host="127.0.0.1", port=9999, kernel_path=None, has_gui=False):
         self.host = host
         self.port = port
         self.running = True
-        self.has_gui = True
+        self.has_gui = has_gui
 
         if kernel_path is None:
             kernel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vm_kernel.cl")
@@ -263,11 +264,11 @@ class GhcGpuServer:
         self.knl_micro         = cl.Kernel(self.prg, "vm_step_micro")
         self.knl_copy_gc       = cl.Kernel(self.prg, "copy_gc")
         self.knl_repack_ctx    = cl.Kernel(self.prg, "gc_repack_contexts")
-
-        pygame.init()
-        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
-        pygame.display.set_caption("GHC VM on GPU (OpenCL + Copying GC)")
-        self.clock = pygame.time.Clock()
+        if self.has_gui:
+            pygame.init()
+            self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+            pygame.display.set_caption("GHC VM on GPU (OpenCL + Copying GC)")
+            self.clock = pygame.time.Clock()
 
         self.hist_ready   = np.zeros(WIDTH, dtype=np.int32)
         self.hist_suspend = np.zeros(WIDTH, dtype=np.int32)
@@ -531,8 +532,7 @@ class GhcGpuServer:
         query_entry_pc  = int(payload["query_entry_pc"])
         num_query_vars  = int(payload["num_query_vars"])
         query_var_names = payload["query_var_names"]
-        steps_per_frame = int(payload.get("steps_per_frame", 10))
-
+        steps_per_frame = int(payload.get("steps_per_frame", 10)) if self.has_gui else 0
 
         # (A) Context arrays & pool
         ctx_state     = np.zeros(MAX_CTX, dtype=np.int32)
@@ -724,9 +724,10 @@ class GhcGpuServer:
             logger.info(f"[GHC GPU VM] Listening on {self.host}:{self.port} ...")
 
             while self.running:
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
-                        self.running = False
+                if self.has_gui:
+                    for event in pygame.event.get():
+                        if event.type == pygame.QUIT:
+                            self.running = False
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
@@ -754,8 +755,15 @@ class GhcGpuServer:
                         }
                     resp_bytes = (json.dumps(result) + "\n").encode("utf-8")
                     conn.sendall(resp_bytes)
-        pygame.quit()
+        if self.has_gui:
+            pygame.quit()
 
 if __name__ == "__main__":
-    server = GhcGpuServer()
+    parser = argparse.ArgumentParser(description="GHC GPU VM Server")
+    parser.add_argument(
+        "--headless", "--no-gui",
+        action="store_true",
+        help="headless mode (no GUI)")
+    args = parser.parse_args()
+    server = GhcGpuServer(has_gui=not args.headless)
     server.serve_forever()
