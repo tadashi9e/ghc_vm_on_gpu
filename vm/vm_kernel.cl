@@ -681,9 +681,12 @@ inline int gc_forward_word_parallel(int word,
 
     // Speculatively allocate slot in new_heap
     const int new_ptr = atomic_add(to_ptr, n_words);
-    if (new_ptr + n_words > max_heap) return word;
+    int mark = (tag == TAG_REF) ? 1 : ((tag == TAG_LIST) ? 2 : 3);
+    atomic_xchg(&obj_marks[new_ptr], mark);
+    for (int k = 1; k < n_words; ++k) {
+      atomic_xchg(&obj_marks[new_ptr + k], 0);
+    }
 
-    // Copy object payload BEFORE publishing forwarding pointer
     if (tag == TAG_REF) {
       WRITE_NEW_HEAP(new_ptr, MAKE_UNBOUND(new_ptr));
     } else if (tag == TAG_LIST) {
@@ -700,21 +703,14 @@ inline int gc_forward_word_parallel(int word,
     const int fwd_word = MAKE_FWD(new_ptr);
     const int prev = atomic_cmpxchg(&old_heap[old_ptr], first_word, fwd_word);
     if (prev == first_word) {
-      // Won the race! Mark object boundary for parallel wavefront scan:
-      //   1 = REF (skip), 2 = LIST (scan 2 words), 3 = STRUCT (scan arity words)
-      int mark = (tag == TAG_REF) ? 1 : ((tag == TAG_LIST) ? 2 : 3);
-      atomic_xchg(&obj_marks[new_ptr], mark);
-      for (int k = 1; k < n_words; ++k) {
-        atomic_xchg(&obj_marks[new_ptr + k], 0);
-      }
       if (tag == TAG_REF)  return MAKE_REF(new_ptr);
       if (tag == TAG_LIST) return MAKE_LIST(new_ptr);
       return MAKE_STRUCT(new_ptr);
     } else {
       // Lost the race: mark speculative slots as 0 (padding) and retry to read winner
+      atomic_xchg(&obj_marks[new_ptr], 0);
       for (int k = 0; k < n_words; ++k) {
         WRITE_NEW_HEAP(new_ptr + k, MAKE_UNBOUND(new_ptr + k));
-        atomic_xchg(&obj_marks[new_ptr + k], 0);
       }
     }
   }
@@ -749,11 +745,11 @@ __kernel void gc_copy_roots(
     if (atomic_add(&ctx_state[gid], 0) != STATE_FREE) {
       const int base = gid * FRAME_SIZE;
       for (int r = 0; r < FRAME_SIZE; ++r) {
-        const int w = reg_file[base + r];
+        const int w = READ_REG(base + r);
         const int tag = GET_TAG(w);
         if (tag == TAG_REF || tag == TAG_LIST || tag == TAG_STRUCT) {
-          reg_file[base + r] = gc_forward_word_parallel(
-              w, old_heap, new_heap, obj_marks, to_ptr, max_heap);
+          WRITE_REG(base + r, gc_forward_word_parallel(
+              w, old_heap, new_heap, obj_marks, to_ptr, max_heap));
         }
       }
     }
@@ -774,16 +770,31 @@ __kernel void gc_scan_wave(
   const int pos = scan_begin + get_global_id(0);
   if (pos >= scan_end) return;
 
-  // Only threads landing on an object start boundary do work
   const int mark = atomic_add(&obj_marks[pos], 0);
-  if (mark <= 1) return; // 0 = interior/padding, 1 = unbound REF (no children)
+  if (mark <= 1) return;
+
+  // check scannable
+  if (atomic_cmpxchg(&obj_marks[pos], mark, 0) != mark) return;
 
   if (mark == 2) {
-    // LIST object: scan Head (pos) and Tail (pos + 1)
-    const int w0 = READ_NEW_HEAP(pos);
-    const int w1 = READ_NEW_HEAP(pos + 1);
-    WRITE_NEW_HEAP(pos,     gc_forward_word_parallel(w0, old_heap, new_heap, obj_marks, to_ptr, max_heap));
-    WRITE_NEW_HEAP(pos + 1, gc_forward_word_parallel(w1, old_heap, new_heap, obj_marks, to_ptr, max_heap));
+    // LIST object: scan Head, and follow un-scanned Tail chain up to 64 hops
+    int cur = pos;
+    for (int hop = 0; hop < 64; ++hop) {
+      const int w0 = READ_NEW_HEAP(cur);
+      const int w1 = READ_NEW_HEAP(cur + 1);
+      WRITE_NEW_HEAP(cur, gc_forward_word_parallel(w0, old_heap, new_heap, obj_marks, to_ptr, max_heap));
+      const int fwd_tail = gc_forward_word_parallel(w1, old_heap, new_heap, obj_marks, to_ptr, max_heap);
+      WRITE_NEW_HEAP(cur + 1, fwd_tail);
+
+      if (hop + 1 < 64 && GET_TAG(fwd_tail) == TAG_LIST) {
+        const int next_pos = GET_VAL(fwd_tail);
+        if (atomic_cmpxchg(&obj_marks[next_pos], 2, 0) == 2) {
+          cur = next_pos;
+          continue;
+        }
+      }
+      break;
+    }
   } else if (mark == 3) {
     // STRUCT object: scan arity arguments starting at pos + 1
     const int hdr = READ_NEW_HEAP(pos);
