@@ -130,16 +130,16 @@ swipl
 
 ---
 
-## Benchmark Summary
+## Benchmarks
 
-Measured on GPU OpenCL backend (`StepsPerFrame = 100` with live dashboard rendering):
+Measured in headless mode (`--headless`, `steps_per_frame = 0`) against the C++ native compiled backend (`my_little_ghc_compiler`):
 
-* **Takeuchi (`tarai(12, 6, 0, R)`)**: `success` in **1,667.7 ms** (`2,987` steps, `624,313` peak contexts, `40` GC cycles)
-* **8-Queens (`queen(8, Sols)` — 92 sols)**: `success` in **770.18 ms** (`679` steps, `7,566` peak contexts, `0` GC cycles)
-* **Sieve of Eratosthenes (`primes(100, Ps)`)**: `success` in **878.11 ms** (`1,105` steps, `27` peak contexts, `0` GC cycles)
-* **Quicksort (`qsort([5..6], Sorted)`)**: `success` in **663.04 ms** (`102` steps, `19` peak contexts, `0` GC cycles)
-* **Collatz (`collatz(27, Seq)`)**: `success` in **954.25 ms** (`1502` steps, `1` peak contexts, `0` GC cycles)
-* **Long-Running Stress Workload (102,734 steps)**: `success` with **118 GPU-resident GC cycles** averaging **1.86 ms – 4.5 ms** per pause (peak heap `1.01M` cells)
+| Benchmark | Query | CPU Native (C++) | Old GPU VM (Boxed + M&S GC) | New GPU VM (Tagged + Parallel GC) | Speedup vs CPU |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Takeuchi** | `tarai(12, 6, 0, R)` | 1,336.41 ms | 1,260.19 ms | **501.00 ms** *(9 GCs)* | **2.67x** |
+| **8-Queens** | `queen(8, Sols)` (92 sols) | **14.66 ms** | 713.09 ms | 157.50 ms *(0 GCs)* | 0.09x |
+| **10-Queens** | `queen(10, Sols)` (724 sols) | 321.93 ms | — | **294.48 ms** *(2 GCs)* | **1.09x** |
+| **12-Queens** | `queen(12, Sols)` (14,200 sols) | 9,827.11 ms | OOM | **928.52 ms** *(61 GCs, max 9.87 ms)* | **10.58x** |
 
 ---
 
