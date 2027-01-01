@@ -32,6 +32,12 @@ opcode(match_struct, 19).
 opcode(get_arg,      20).
 opcode(make_struct,  21).
 opcode(set_arg,      22).
+opcode(cmp_i,        23).
+opcode(add_i,        24).
+opcode(sub_i,        25).
+opcode(mul_i,        26).
+opcode(div_i,        27).
+opcode(mod_i,        28).
 
 % Special PC constants
 pc_done(-1).
@@ -102,32 +108,82 @@ alloc_heap_node(Tag, Val, Arity, A0, A1,
     append(Ts, [Tag], Ts1), append(Vs, [Val], Vs1), append(As, [Arity], As1),
     append(X0, [A0], X0_1), append(X1, [A1], X1_1).
 
-init_inst_table(insts(2, Ops, A0s, A1s, Outs, Oks, Fails, [])) :-
-    Ops   = '[|]'(10, '[|]'(12, [])),  % put_nil(10), unify(12)
-    A0s   = '[|]'(0,  '[|]'(0,  [])),  % 0, reg0
-    A1s   = '[|]'(0,  '[|]'(1,  [])),  % 0, reg1
-    Outs  = '[|]'(0,  '[|]'(-1, [])),
-    Oks   = '[|]'(-1, '[|]'(-1, [])),  % PC_DONE
-    Fails = '[|]'(-2, '[|]'(-2, [])).  % PC_FAIL
+init_inst_table(insts(2,
+                      [inst(put_nil, empty, empty, empty, done, fail),
+                       inst(unify, reg(0), reg(1), empty, done, fail)],
+                      [])).
 
-current_pc(insts(PC, _, _, _, _, _, _, _), PC).
+current_pc(insts(PC, _, _), PC).
 
 emit_micro(Op, A0, A1, Out, OkPC, FailPC,
-           insts(PC, Ops, A0s, A1s, Outs, Oks, Fails, Pool),
-           insts(PC1, Ops1, A0s1, A1s1, Outs1, Oks1, Fails1, Pool), PC) :-
+           insts(PC, Insts, Pool),
+           insts(PC1, Insts1, Pool), PC) :-
     PC1 is PC + 1,
-    append(Ops,   [Op],     Ops1),
-    append(A0s,   [A0],     A0s1),
-    append(A1s,   [A1],     A1s1),
-    append(Outs,  [Out],    Outs1),
-    append(Oks,   [OkPC],   Oks1),
-    append(Fails, [FailPC], Fails1).
+    append(Insts, [inst(Op, A0, A1, Out, OkPC, FailPC)], Insts1).
 
 emit_tpl_pool(Specs,
-              insts(PC, Ops, A0s, A1s, Outs, Oks, Fails, Pool),
-              insts(PC, Ops, A0s, A1s, Outs, Oks, Fails, Pool1), Base) :-
+              insts(PC, Insts, Pool),
+              insts(PC, Insts, Pool1), Base) :-
     length(Pool, Base),
     append(Pool, Specs, Pool1).
+
+dump_insts(insts(_, Insts, Pool), EntryMap) :-
+    dump_insts_aux(Insts, Pool, EntryMap, 0).
+dump_insts_aux([], _, _, _) :- !.
+dump_insts_aux([inst(Op, A0, A1, Out, Ok, Fail)|Insts], Pool, EntryMap, PC) :- !,
+    ( member(PredKey-PC, EntryMap) ; PredKey = ' '),
+    format('~t~d~3| ~w~15|: ~18|~w ~30|~w~45|~w~60|~w~70| | ~w~78| ~w~n',
+           [PC, PredKey, Op, A0, A1, Out, Ok, Fail]),
+    ( A1 = arity(Arity), Out = tpl(Index) -> dump_tpl_aux(Index, Arity, Pool)
+    ; true ),
+    PC1 is PC + 1,
+    dump_insts_aux(Insts, Pool, EntryMap, PC1).
+
+dump_tpl_aux(Index, Arity, Pool) :-
+    ( Index == 0 -> dump_tpl_aux2(Arity, Pool, 0)
+    ; Pool = [_ | Pool2], Index1 is Index - 1, dump_tpl_aux(Index1, Arity, Pool2) ).
+dump_tpl_aux2(0, _, _) :- !, nl.
+dump_tpl_aux2(Count, [Spec|Pool], Reg) :-
+    format('  reg(~w) => out(~w)', [Spec, Reg]),
+    Count1 is Count - 1,
+    Reg1 is Reg + 1,
+    dump_tpl_aux2(Count1, Pool, Reg1).
+
+query_insts_ops([], []) :- !.
+query_insts_ops([inst(OpName, _, _, _, _, _)|Insts], [OpCode|Ops]) :-
+    opcode(OpName, OpCode),
+    query_insts_ops(Insts, Ops).
+query_insts_a0s([], []) :- !.
+query_insts_a0s([inst(_,A0,_,_,_,_)|Insts], [A0Val|A0s]) :-
+    ( A0 = empty -> A0Val = 0
+    ; A0 =.. [_, A0Val] ),
+    query_insts_a0s(Insts, A0s).
+query_insts_a1s([], []) :- !.
+query_insts_a1s([inst(_,_,A1,_,_,_)|Insts], [A1Val|A1s]) :-
+    ( A1 = empty -> A1Val = 0
+    ; A1 =.. [_, A1Val] ),
+    query_insts_a1s(Insts, A1s).
+
+query_insts_outs([], []) :- !.
+query_insts_outs([inst(_,_,_,Out,_,_)|Insts], [OutCode|Outs]) :-
+    ( Out = empty -> OutCode = 0
+    ; Out = type(T) -> cmp_code(T, OutCode)
+    ; Out =.. [_, OutCode] ),
+    query_insts_outs(Insts, Outs).
+
+query_insts_oks([], []) :- !.
+query_insts_oks([inst(_,_,_,_,Ok,_)|Insts], [OkPC|OkPCs]) :-
+    ( Ok == done -> pc_done(OkPC)
+    ; Ok == fail -> pc_fail(OkPC)
+    ; Ok = pc(OkPC) ),
+    query_insts_oks(Insts, OkPCs).
+
+query_insts_fails([], []) :- !.
+query_insts_fails([inst(_,_,_,_,_,Fail)|Insts], [FailPC|FailPCs]) :-
+    ( Fail == done -> pc_done(FailPC)
+    ; Fail == fail -> pc_fail(FailPC)
+    ; Fail = pc(FailPC) ),
+    query_insts_fails(Insts, FailPCs).
 
 % ---------------------------------------------------------------------
 % Register Bindings (in / Y / X Registers to SSA Slots)
@@ -165,13 +221,21 @@ compile_gir_file(GirFile, Query, StepsPerFrame, Payload) :-
     compile_query(Query, EntryMap, H1, HFinal, I1, IFinal, QueryDict),
     HFinal = heap(_, Ts, Vs, As, X0, X1),
     HeapDict = _{tag: Ts, val: Vs, arity: As, arg0: X0, arg1: X1},
-    IFinal = insts(_, Ops, A0s, A1s, Outs, Oks, Fails, Pool),
+    IFinal = insts(_, Insts, Pool),
+    dump_insts(IFinal, EntryMap),
+    query_insts_ops(Insts, Ops),
+    query_insts_a0s(Insts, A0s),
+    query_insts_a1s(Insts, A1s),
+    query_insts_outs(Insts, Outs),
+    query_insts_oks(Insts, Oks),
+    query_insts_fails(Insts, Fails),
     InstDict = _{
         inst_op: Ops, inst_a0: A0s, inst_a1: A1s,
         inst_out: Outs, inst_ok: Oks, inst_fail: Fails,
         arg_tpl_pool: Pool
     },
-    merge_dicts([HeapDict, InstDict, QueryDict, _{steps_per_frame: StepsPerFrame}], Payload).
+    merge_dicts([HeapDict, InstDict, QueryDict, _{steps_per_frame: StepsPerFrame}], Payload),
+    format('Payload=~w~n', [Payload]).
 
 filter_reachable_preds([], _, _, []).
 filter_reachable_preds([PredKey | Queue], AllPreds, Visited, Result) :-
@@ -207,17 +271,14 @@ compile_all_preds([pred(PredKey, Clauses) | Rest], EntryMap, H0, H2, I0, I2) :-
     compile_all_preds(Rest, EntryMap, H1, H2, I1, I2).
 
 compile_pred_clauses([], _, RetryPC, _, H, H, I0, I1) :-
-    opcode(suspend, Op),
-    pc_done(Done), pc_fail(Fail),
-    emit_micro(Op, RetryPC, 0, -1, Done, Fail, I0, I1, _).
+    emit_micro(suspend, pc(RetryPC), empty, empty, done, fail, I0, I1, _).
 
 compile_pred_clauses([Clause | Rest], Arity, RetryPC, EntryMap, H0, H2, I0, I2) :-
     current_pc(I0, CurClausePC),
     compile_one_clause(Clause, Arity, FailTargetPC, EntryMap, H0, H1, I0, Ia),
     (   Rest = [clause(_, [otherwise | _]) | _]
     ->  current_pc(Ia, FailTargetPC),
-        opcode(suspend, OpSusp), pc_fail(Fail),
-        emit_micro(OpSusp, CurClausePC, 0, -1, NextClausePC, Fail, Ia, I1, _),
+        emit_micro(suspend, pc(CurClausePC), empty, empty, pc(NextClausePC), fail, Ia, I1, _),
         current_pc(I1, NextClausePC)
     ;   I1 = Ia,
         current_pc(I1, FailTargetPC)
@@ -228,9 +289,8 @@ compile_one_clause(clause(_, Insts), Arity, NextClausePC, EntryMap, H0, H2, I0, 
     split_at_activate(Insts, GuardInsts, BodyInsts),
     init_in_regs(1, Arity, RMap0),
     StartSlot = Arity,
-    opcode(enter, OpEnter),
-    pc_fail(Fail),
-    emit_micro(OpEnter, NumVars, Arity, -1, FirstGuardPC, Fail, I0, Ia, _),
+    emit_micro(enter, nvars(NumVars), arity(Arity), empty, pc(FirstGuardPC), fail,
+               I0, Ia, _),
     current_pc(Ia, FirstGuardPC),
     compile_guard_chain(GuardInsts, NextClausePC, RMap0, RMap1, StartSlot, Slot1, H0, H1, Ia, Ib),
     compile_body_chain(BodyInsts, EntryMap, RMap1, _, Slot1, NumVars, H1, H2, Ib, I2).
@@ -252,32 +312,29 @@ compile_guard_chain([Inst | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2)
 
 compile_guard_chain([wait(Reg) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Reg, RMap0, V0),
-    opcode(cmp, Op),
-    emit_micro(Op, V0, V0, 4, NextPC, FailPC, I0, I1, _),
+    emit_micro(cmp, reg(V0), reg(V0), type('=='), pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 
 % check_nil(Reg) -> OP_MATCH_NIL
 compile_guard_chain([check_nil(Reg) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Reg, RMap0, V0),
-    opcode(match_nil, Op),
-    emit_micro(Op, V0, 0, -1, NextPC, FailPC, I0, I1, _),
+    emit_micro(match_nil, reg(V0), empty, empty, pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 
 compile_guard_chain([check_constant(C, Reg) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
     integer(C), !,
     lookup_reg(Reg, RMap0, V0),
-    opcode(match_int, Op),
-    emit_micro(Op, V0, C, -1, NextPC, FailPC, I0, I1, _),
+    emit_micro(match_int, reg(V0), integer(C), empty, pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 
 compile_guard_chain([check_structure(F/Arity, Reg) | Rest0], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Reg, RMap0, StructSlot),
     func_id(F, FID),
-    opcode(match_struct, OpMatch),
-    emit_micro(OpMatch, StructSlot, FID, Arity, NextPC, FailPC, I0, Ia, _),
+    emit_micro(match_struct, reg(StructSlot), fid(FID), arity(Arity),
+               pc(NextPC), pc(FailPC), I0, Ia, _),
     current_pc(Ia, NextPC),
     parse_read_struct_args(0, Arity, StructSlot, Rest0, Rest1, FailPC, RMap0, RMap1, S0, S1, H0, H1, Ia, Ib),
     compile_guard_chain(Rest1, FailPC, RMap1, RMap2, S1, S2, H1, H2, Ib, I2).
@@ -294,8 +351,8 @@ compile_guard_chain([seq(3, _), Out1, Out2, out_variable(ResReg, _), call(Arith/
     guard_out_to_slot(Out2, RMapA, RMapB, SA, SB, Ia, Ib, Slot1),
     OutSlot = SB, SC is SB + 1,
     bind_reg(ResReg, OutSlot, RMapB, RMap1),
-    opcode(OpName, Op),
-    emit_micro(Op, Slot0, Slot1, OutSlot, NextPC, FailPC, Ib, I1, _),
+    emit_micro(OpName, reg(Slot0), reg(Slot1), reg(OutSlot),
+               pc(NextPC), pc(FailPC), Ib, I1, _),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap1, RMap2, SC, S2, H0, H2, I1, I2).
 
@@ -307,10 +364,14 @@ compile_guard_chain([seq(2, _), out_variable(DstReg, _), out_value(SrcReg, _), c
 
 compile_guard_chain([seq(2, _), Out1, Out2, call(Cmp/2) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     guard_out_to_slot(Out1, RMap0, RMapA, S0, SA, I0, Ia, Slot0),
-    guard_out_to_slot(Out2, RMapA, RMap1, SA, S1, Ia, Ib, Slot1),
-    cmp_code(Cmp, CmpCode),
-    opcode(cmp, Op),
-    emit_micro(Op, Slot0, Slot1, CmpCode, NextPC, FailPC, Ib, I1, _),
+    ( Out2 = out_constant(N, reg(out, 2)), integer(N)
+    ->
+    RMapA = RMap1, SA = S1, Ia = Ib,
+    emit_micro(cmp_i, reg(Slot0), integer(N), type(Cmp),
+               pc(NextPC), pc(FailPC), Ib, I1, _)
+    ; guard_out_to_slot(Out2, RMapA, RMap1, SA, S1, Ia, Ib, Slot1),
+      emit_micro(cmp, reg(Slot0), reg(Slot1), type(Cmp),
+                 pc(NextPC), pc(FailPC), Ib, I1, _) ),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap1, RMap2, S1, S2, H0, H2, I1, I2).
 
@@ -318,8 +379,8 @@ parse_read_struct_args(Idx, Arity, _, Stream, Stream, _, RMap, RMap, S, S, H, H,
     Idx >= Arity, !.
 parse_read_struct_args(Idx, Arity, StructSlot, Stream0, Stream2, FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
     extract_read_child(Stream0, Stream1, ChildSlot, ChildFollowups, RMap0, RMapA, S0, SA),
-    opcode(get_arg, OpGet),
-    emit_micro(OpGet, StructSlot, Idx, ChildSlot, NextPC, FailPC, I0, Ia, _),
+    emit_micro(get_arg, reg(StructSlot), index(Idx), reg(ChildSlot),
+               pc(NextPC), pc(FailPC), I0, Ia, _),
     current_pc(Ia, NextPC),
     run_read_followups(ChildFollowups, FailPC, RMapA, RMapB, SA, SB, H0, HA, Ia, Ib),
     Idx1 is Idx + 1,
@@ -328,8 +389,8 @@ parse_read_struct_args(Idx, Arity, StructSlot, Stream0, Stream2, FailPC, RMap0, 
 parse_read_list_chain(ListSlot, Stream0, Stream2, FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
     extract_read_child(Stream0, Stream1, HeadSlot, HeadFollowups, RMap0, RMapA, S0, SA),
     extract_read_child(Stream1, Stream2, TailSlot, TailFollowups, RMapA, RMapB, SA, SB),
-    opcode(match_list, Op),
-    emit_micro(Op, ListSlot, HeadSlot, TailSlot, NextPC, FailPC, I0, Ia, _),
+    emit_micro(match_list, reg(ListSlot), reg(HeadSlot), reg(TailSlot),
+               pc(NextPC), pc(FailPC), I0, Ia, _),
     current_pc(Ia, NextPC),
     run_read_followups(HeadFollowups, FailPC, RMapB, RMapC, SB, SC, H0, H1, Ia, Ib),
     run_read_followups(TailFollowups, FailPC, RMapC, RMap2, SC, S2, H1, H2, Ib, I2).
@@ -359,23 +420,23 @@ consume_read_subtree(Stream0, Stream2, [HKind, TKind], RMap0, RMap2, S0, S2) :-
     TKind = child(TSlot, TFollow).
 run_read_followups([], _, RMap, RMap, S, S, H, H, I, I).
 run_read_followups([nil(Slot) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
-    opcode(match_nil, Op),
-    emit_micro(Op, Slot, 0, -1, NextPC, FailPC, I0, I1, _),
+    emit_micro(match_nil, reg(Slot), empty, empty,
+               pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     run_read_followups(Fs, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 run_read_followups([const(Slot, C) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
-    opcode(match_int, Op),
-    emit_micro(Op, Slot, C, -1, NextPC, FailPC, I0, I1, _),
+    emit_micro(match_int, reg(Slot), integer(C), empty,
+               pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     run_read_followups(Fs, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 run_read_followups([eq(S_a, S_b) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
-    opcode(cmp, Op),
-    emit_micro(Op, S_a, S_b, 4, NextPC, FailPC, I0, I1, _), % 4: ==
+    emit_micro(cmp, reg(S_a), reg(S_b), type('=='),
+               pc(NextPC), pc(FailPC), I0, I1, _), % 4: ==
     current_pc(I1, NextPC),
     run_read_followups(Fs, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 run_read_followups([list(Slot, [child(HS, HF), child(TS, TF)]) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
-    opcode(match_list, Op),
-    emit_micro(Op, Slot, HS, TS, NextPC, FailPC, I0, Ia, _),
+    emit_micro(match_list, reg(Slot), reg(HS), reg(TS),
+               pc(NextPC), pc(FailPC), I0, Ia, _),
     current_pc(Ia, NextPC),
     run_read_followups(HF, FailPC, RMap0, RMap1, S0, S1, H0, H1, Ia, Ib),
     run_read_followups(TF, FailPC, RMap1, RMapA, S1, SA, H1, HA, Ib, Ic),
@@ -385,8 +446,8 @@ guard_out_to_slot(out_value(Reg, _), RMap, RMap, S, S, I, I, Slot) :- !,
 guard_out_to_slot(out_constant(C, _), RMap, RMap, S0, S1, I0, I1, Slot) :-
     integer(C),
     Slot = S0, S1 is S0 + 1,
-    opcode(put_int, Op),
-    emit_micro(Op, C, 0, Slot, NextPC, -2, I0, I1, _),
+    emit_micro(put_int, integer(C), empty, reg(Slot),
+               pc(NextPC), fail, I0, I1, _),
     current_pc(I1, NextPC).
 cmp_code('<',   0).
 cmp_code('=<',  1).
@@ -407,45 +468,40 @@ compile_body_chain([get_value(Src, Dst) | Rest], EntryMap, RMap0, RMap2, S0, S2,
     lookup_reg(Src, RMap0, V0),
     lookup_reg(Dst, RMap0, V1),
     body_next_pc(Rest, I0, NextPC),
-    opcode(unify, Op), pc_fail(Fail),
-    emit_micro(Op, V0, V1, -1, NextPC, Fail, I0, I1, _),
+    emit_micro(unify, reg(V0), reg(V1), empty, NextPC, fail, I0, I1, _),
     compile_body_chain(Rest, EntryMap, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 % get_nil(Dst) -> OP_PUT_NIL(Tmp) + OP_UNIFY(Dst, Tmp)
 compile_body_chain([get_nil(Dst) | Rest], EntryMap, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Dst, RMap0, V0),
     Tmp = S0, S1 is S0 + 1,
-    opcode(put_nil, OpNil), opcode(unify, OpUni), pc_fail(Fail),
-    emit_micro(OpNil, 0, 0, Tmp, PC2, Fail, I0, Ia, _),
+    emit_micro(put_nil, empty, empty, reg(Tmp), pc(PC2), fail, I0, Ia, _),
     current_pc(Ia, PC2),
     body_next_pc(Rest, Ia, NextPC),
-    emit_micro(OpUni, V0, Tmp, -1, NextPC, Fail, Ia, I1, _),
+    emit_micro(unify, reg(V0), reg(Tmp), empty, NextPC, fail, Ia, I1, _),
     compile_body_chain(Rest, EntryMap, RMap0, RMap2, S1, S2, H0, H2, I1, I2).
 % get_constant(C, Dst) -> OP_PUT_INT(C, Tmp) + OP_UNIFY(Dst, Tmp)
 compile_body_chain([get_constant(C, Dst) | Rest], EntryMap, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
     integer(C), !,
     lookup_reg(Dst, RMap0, V0),
     Tmp = S0, S1 is S0 + 1,
-    opcode(put_int, OpInt), opcode(unify, OpUni), pc_fail(Fail),
-    emit_micro(OpInt, C, 0, Tmp, PC2, Fail, I0, Ia, _),
+    emit_micro(put_int, integer(C), empty, reg(Tmp), pc(PC2), fail, I0, Ia, _),
     current_pc(Ia, PC2),
     body_next_pc(Rest, Ia, NextPC),
-    emit_micro(OpUni, V0, Tmp, -1, NextPC, Fail, Ia, I1, _),
+    emit_micro(unify, reg(V0), reg(Tmp), empty, NextPC, fail, Ia, I1, _),
     compile_body_chain(Rest, EntryMap, RMap0, RMap2, S1, S2, H0, H2, I1, I2).
 % get_structure(F/Arity, Dst) + unify_* operations
 compile_body_chain([get_structure(F/Arity, Dst) | Rest0], EntryMap, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Dst, RMap0, V0),
     build_struct_micro(F, Arity, Rest0, Rest1, StructSlot, RMap0, RMap1, S0, S1, I0, Ia),
     body_next_pc(Rest1, Ia, NextPC),
-    opcode(unify, OpUni), pc_fail(Fail),
-    emit_micro(OpUni, V0, StructSlot, -1, NextPC, Fail, Ia, I1, _),
+    emit_micro(unify, reg(V0), reg(StructSlot), empty, NextPC, fail, Ia, I1, _),
     compile_body_chain(Rest1, EntryMap, RMap1, RMap2, S1, S2, H0, H2, I1, I2).
 % get_list(Dst) + unify_* stream
 compile_body_chain([get_list(Dst) | Rest0], EntryMap, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :- !,
     lookup_reg(Dst, RMap0, V0),
     parse_build_list(Rest0, Rest1, ListSlot, RMap0, RMap1, S0, S1, I0, Ia),
     body_next_pc(Rest1, Ia, NextPC),
-    opcode(unify, OpUni), pc_fail(Fail),
-    emit_micro(OpUni, V0, ListSlot, -1, NextPC, Fail, Ia, I1, _),
+    emit_micro(unify, reg(V0), reg(ListSlot), empty, NextPC, fail, Ia, I1, _),
     compile_body_chain(Rest1, EntryMap, RMap1, RMap2, S1, S2, H0, H2, I1, I2).
 % par(Arity, _) / tail(Arity, _) + arguments + spawn / execute
 compile_body_chain([CallHdr | Rest0], EntryMap, RMap0, RMap2, S0, S3, H0, H2, I0, I2) :-
@@ -471,23 +527,20 @@ parse_build_term([write_void | Rest], Rest, NewSlot, RMap, RMap, S0, S1, I, I) :
 parse_build_term([OpNil | Rest], Rest, NewSlot, RMap, RMap, S0, S1, I0, I1) :-
     (OpNil = unify_nil ; OpNil = write_nil), !,
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_nil, Op), pc_fail(Fail),
-    emit_micro(Op, 0, 0, NewSlot, NextPC, Fail, I0, I1, _),
+    emit_micro(put_nil, empty, empty, reg(NewSlot), pc(NextPC), fail, I0, I1, _),
     current_pc(I1, NextPC).
 parse_build_term([OpConst | Rest], Rest, NewSlot, RMap, RMap, S0, S1, I0, I1) :-
     (OpConst = unify_constant(C) ; OpConst = write_constant(C)),
     integer(C), !,
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_int, Op), pc_fail(Fail),
-    emit_micro(Op, C, 0, NewSlot, NextPC, Fail, I0, I1, _),
+    emit_micro(put_int, integer(C), empty, reg(NewSlot), pc(NextPC), fail, I0, I1, _),
     current_pc(I1, NextPC).
 parse_build_term([OpConst | Rest], Rest, NewSlot, RMap, RMap, S0, S1, I0, I1) :-
     (OpConst = unify_constant(C) ; OpConst = write_constant(C)),
     atom(C), !,
     func_id(C, FID),
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_int, Op), pc_fail(Fail),
-    emit_micro(Op, FID, 0, NewSlot, NextPC, Fail, I0, I1, _),
+    emit_micro(put_int, fid(FID), empty, reg(NewSlot), pc(NextPC), fail, I0, I1, _),
     current_pc(I1, NextPC).
 parse_build_term([OpStruct | Rest0], Rest1, StructSlot, RMap0, RMap1, S0, S1, I0, I1) :-
     (OpStruct = unify_structure(F/Arity) ; OpStruct = write_structure(F/Arity)), !,
@@ -507,15 +560,15 @@ parse_build_list(Stream0, Stream2, ListSlot, RMap0, RMap2, S0, S3, I0, I2) :-
     parse_build_term(Stream0, Stream1, HSlot, RMap0, RMap1, S0, S1, I0, Ia),
     parse_build_term(Stream1, Stream2, TSlot, RMap1, RMap2, S1, S2, Ia, Ib),
     ListSlot = S2, S3 is S2 + 1,
-    opcode(make_list, Op), pc_fail(Fail),
-    emit_micro(Op, HSlot, TSlot, ListSlot, NextPC, Fail, Ib, I2, _),
+    emit_micro(make_list, reg(HSlot), reg(TSlot), reg(ListSlot),
+               pc(NextPC), fail, Ib, I2, _),
     current_pc(I2, NextPC).
 
 build_struct_micro(F, Arity, Stream0, Stream1, StructSlot, RMap0, RMap1, S0, S2, I0, I2) :-
     func_id(F, FID),
     StructSlot = S0, S1 is S0 + 1,
-    opcode(make_struct, OpMake), pc_fail(Fail),
-    emit_micro(OpMake, FID, Arity, StructSlot, PC1, Fail, I0, Ia, _),
+    emit_micro(make_struct, fid(FID), arity(Arity), reg(StructSlot),
+               pc(PC1), fail, I0, Ia, _),
     current_pc(Ia, PC1),
     build_struct_args(0, Arity, StructSlot, Stream0, Stream1, RMap0, RMap1, S1, S2, Ia, I2).
 
@@ -523,8 +576,8 @@ build_struct_args(Idx, Arity, _, Stream, Stream, RMap, RMap, S, S, I, I) :-
     Idx >= Arity, !.
 build_struct_args(Idx, Arity, StructSlot, Stream0, Stream2, RMap0, RMap2, S0, S2, I0, I2) :-
     parse_build_term(Stream0, Stream1, ArgSlot, RMap0, RMap1, S0, S1, I0, Ia),
-    opcode(set_arg, OpSet), pc_fail(Fail),
-    emit_micro(OpSet, StructSlot, Idx, ArgSlot, NextPC, Fail, Ia, Ib, _),
+    emit_micro(set_arg, reg(StructSlot), index(Idx), reg(ArgSlot),
+               pc(NextPC), fail, Ia, Ib, _),
     current_pc(Ib, NextPC),
     Idx1 is Idx + 1,
     build_struct_args(Idx1, Arity, StructSlot, Stream1, Stream2, RMap1, RMap2, S1, S2, Ib, I2).
@@ -544,16 +597,15 @@ collect_call_stream([out_variable(Reg, _) | Rest], [NewSlot | Slots], Pred, Kind
 
 collect_call_stream([out_nil(_) | Rest], [NewSlot | Slots], Pred, Kind, Rem, RMap0, RMap2, S0, S2, I0, I2) :- !,
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_nil, Op), pc_fail(Fail),
-    emit_micro(Op, 0, 0, NewSlot, NextPC, Fail, I0, Ia, _),
+    emit_micro(put_nil, empty, empty, reg(NewSlot), pc(NextPC), fail, I0, Ia, _),
     current_pc(Ia, NextPC),
     collect_call_stream(Rest, Slots, Pred, Kind, Rem, RMap0, RMap2, S1, S2, Ia, I2).
 
 collect_call_stream([out_constant(C, _) | Rest], [NewSlot | Slots], Pred, Kind, Rem, RMap0, RMap2, S0, S2, I0, I2) :-
     integer(C), !,
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_int, Op), pc_fail(Fail),
-    emit_micro(Op, C, 0, NewSlot, NextPC, Fail, I0, Ia, _),
+    emit_micro(put_int, integer(C), empty, reg(NewSlot),
+               pc(NextPC), fail, I0, Ia, _),
     current_pc(Ia, NextPC),
     collect_call_stream(Rest, Slots, Pred, Kind, Rem, RMap0, RMap2, S1, S2, Ia, I2).
 
@@ -561,8 +613,8 @@ collect_call_stream([out_constant(C, _) | Rest], [NewSlot | Slots], Pred, Kind, 
     atom(C), !,
     func_id(C, FID),
     NewSlot = S0, S1 is S0 + 1,
-    opcode(put_int, Op), pc_fail(Fail),
-    emit_micro(Op, FID, 0, NewSlot, NextPC, Fail, I0, Ia, _),
+    emit_micro(put_int, fid(FID), empty, reg(NewSlot),
+               pc(NextPC), fail, I0, Ia, _),
     current_pc(Ia, NextPC),
     collect_call_stream(Rest, Slots, Pred, Kind, Rem, RMap0, RMap2, S1, S2, Ia, I2).
 
@@ -572,44 +624,38 @@ collect_call_stream([out_list(_) | Rest0], [ListSlot | Slots], Pred, Kind, Rem, 
 
 emit_call_micro(_, _, Builtin/3, 3, [S0, S1, OutS], _, RestBody, Slot, Slot, I0, I1) :-
     member(Builtin-OpName, ['__add__'-add, '__sub__'-sub, '__mul__'-mul, '__div__'-div, '__mod__'-mod]), !,
-    opcode(OpName, Op), pc_fail(Fail),
     body_next_pc(RestBody, I0, NextPC),
-    emit_micro(Op, S0, S1, OutS, NextPC, Fail, I0, I1, _).
+    emit_micro(OpName, reg(S0), reg(S1), reg(OutS), NextPC, fail, I0, I1, _).
 
-emit_call_micro(_, _, Builtin/2, 2, [S0, OutS], _, RestBody, Slot0, Slot1, I0, I1) :-
-    member(Builtin-OpName, ['__inc__'-add, '__dec__'-sub]), !,
-    OneSlot = Slot0, Slot1 is Slot0 + 1,
-    opcode(put_int, OpInt), opcode(OpName, Op), pc_fail(Fail),
-    emit_micro(OpInt, 1, 0, OneSlot, PC2, Fail, I0, Ia, _),
-    current_pc(Ia, PC2),
-    body_next_pc(RestBody, Ia, NextPC),
-    emit_micro(Op, S0, OneSlot, OutS, NextPC, Fail, Ia, I1, _).
+emit_call_micro(_, _, '__inc__'/2, 2, [S0, OutS], _, RestBody, Slot, Slot, I0, I1) :-
+    body_next_pc(RestBody, I0, NextPC),
+    emit_micro(add_i, reg(S0), integer(1), reg(OutS), NextPC, fail, I0, I1, _), !.
+emit_call_micro(_, _, '__dec__'/2, 2, [S0, OutS], _, RestBody, Slot, Slot, I0, I1) :-
+    body_next_pc(RestBody, I0, NextPC),
+    emit_micro(sub_i, reg(S0), integer(1), reg(OutS), NextPC, fail, I0, I1, _), !.
 
 emit_call_micro(_, Kind2, PredKey, Arity, ArgSlots, EntryMap, RestBody, Slot, Slot, I0, I1) :-
     member(PredKey-TargetPC, EntryMap), !,
     emit_tpl_pool(ArgSlots, I0, Ia, TplBase),
-    pc_fail(Fail),
     (   Kind2 == execute
-    ->  opcode(jump, OpJump), pc_done(Done),
-        emit_micro(OpJump, TargetPC, Arity, TplBase, Done, Fail, Ia, I1, _)
-    ;   opcode(spawn, OpSpawn),
-        body_next_pc(RestBody, Ia, NextPC),
-        emit_micro(OpSpawn, TargetPC, Arity, TplBase, NextPC, Fail, Ia, I1, _)
+    ->  emit_micro(jump, pc(TargetPC), arity(Arity), tpl(TplBase),
+                   done, fail, Ia, I1, _)
+    ;   body_next_pc(RestBody, Ia, NextPC),
+        emit_micro(spawn, pc(TargetPC), arity(Arity), tpl(TplBase),
+                   NextPC, fail, Ia, I1, _)
     ).
 
 emit_call_micro(_, Kind2, PredKey, _, _, EntryMap, RestBody, Slot, Slot, I0, I1) :-
     \+ member(PredKey-_, EntryMap), !,
-    opcode(put_nil, OpNil), pc_fail(Fail),
     (   Kind2 == execute
-    ->  pc_done(Done),
-        emit_micro(OpNil, 0, 0, Slot, Done, Fail, I0, I1, _)
+    ->  emit_micro(put_nil, empty, empty, Slot, done, fail, I0, I1, _)
     ;   body_next_pc(RestBody, I0, NextPC),
-        emit_micro(OpNil, 0, 0, Slot, NextPC, Fail, I0, I1, _)
+        emit_micro(put_nil, empty, empty, Slot, NextPC, fail, I0, I1, _)
     ).
 
-body_next_pc([], _, Done) :- !, pc_done(Done).
-body_next_pc([proceed | _], _, Done) :- !, pc_done(Done).
-body_next_pc(_, I, NextPC) :-
+body_next_pc([], _, done) :- !.
+body_next_pc([proceed | _], _, done) :- !.
+body_next_pc(_, I, pc(NextPC)) :-
     current_pc(I, Cur),
     NextPC is Cur + 1.
 % ---------------------------------------------------------------------

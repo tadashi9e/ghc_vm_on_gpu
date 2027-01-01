@@ -1,4 +1,4 @@
-# ghc_vm_on_gpu
+# GHC VM on GPU
 
 **ghc_vm_on_gpu** is a massively parallel **Guarded Horn Clauses (GHC)** Virtual Machine running on **GPU (OpenCL)** with a real-time memory & process visualizer.
 
@@ -30,37 +30,48 @@ ghc_vm_on_gpu/
 
 ## Key Architecture & Features
 
-### 1. Uniform 3-Tuple CPS Micro-Instruction Set (22 Opcodes)
+### 1. 32-bit Tagged Word & Unified Heap Architecture
+* **Unified `int32` Heap**: Replaces separate Structure-of-Arrays (SoA) term buffers and global binding tables with a single `int32` heap storing unbound variables (`TAG_UNBOUND`, 1 word), list cells (`TAG_LIST`, 2 words), and variable-arity structures (`TAG_STRUCT` with `TAG_HDR`, `1 + N` words).
+* **Zero-Allocation Immediates**: 29-bit signed integers (`TAG_INT`, `-268,435,456` to `268,435,455`) and atoms (`TAG_ATOM`) are encoded directly inside 32-bit words without consuming heap memory.
+* **Context-Private Fixed Register File**: Each context owns a dedicated 24-word register frame (`reg_file[ctx_id * 24]`), removing dynamic frame allocation and cross-context frame contention.
+* **Coherent Multi-SM Memory Access**: Shared heap and register operations use L2-coherent atomic primitives (`atomic_add(..., 0)` / `atomic_xchg`) to prevent L1 cache staleness across GPU compute units, with acyclic heap-address ordering (`higher ptr -> lower ptr`) during variable-to-variable unification.
+
+### 2. Uniform 3-Tuple CPS Micro-Instruction Set
 To avoid branch divergence and complex stack manipulation on GPU SIMT hardware, GIRL instructions are lowered into flat, fixed-width 3-tuple CPS records (`op, a0, a1, out, ok, fail`):
-* **Control & Frame Management**: `OP_ENTER` (direct parent-frame argument copy), `OP_SPAWN` (lock-free parallel goal creation), `OP_JUMP` (zero-overhead tail-call optimization), `OP_SUSPEND` (non-deterministic guard suspension).
-* **Guard Matching**: `OP_MATCH_INT`, `OP_MATCH_NIL`, `OP_MATCH_LIST`, `OP_MATCH_STRUCT`, `OP_GET_ARG`, `OP_CMP`.
-* **Term Construction & Unification**: `OP_PUT_INT`, `OP_PUT_NIL`, `OP_MAKE_LIST`, `OP_MAKE_STRUCT`, `OP_SET_ARG`, `OP_UNIFY` (parallel recursive unification).
-* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD`.
+* **Control & Register Management**: `OP_ENTER` (context-private register setup & template argument loading), `OP_SPAWN` (lock-free parallel goal creation), `OP_JUMP` (zero-overhead tail-call optimization), `OP_SUSPEND` (non-deterministic guard suspension).
+* **Guard Matching**: `OP_MATCH_INT`, `OP_MATCH_NIL`, `OP_MATCH_LIST`, `OP_MATCH_STRUCT`, `OP_GET_ARG`, `OP_CMP`, and `OP_CMP_I` for immediate integer comparison.
+* **Term Construction & Unification**: `OP_PUT_VAR`, `OP_PUT_INT`, `OP_PUT_NIL`, `OP_MAKE_LIST`, `OP_MAKE_STRUCT`, `OP_SET_ARG`, `OP_UNIFY` / `OP_UNIFY_NODE` (parallel recursive unification).
+* **Arithmetic ALU**: `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_MOD` and `OP_ADD_I`, `OP_SUB_I`, `OP_MUL_I`, `OP_DIV_I`, `OP_MOD_I` (with 64-bit intermediate overflow and 29-bit range checks).
 
-### 2. Zero-ABA GPU-Resident Parallel Garbage Collector
-* **Lock-Free Array Pool Allocation**: Contexts, heap cells, and fixed-size register frames (`FRAME_SIZE = 24`) are claimed via atomic bump pointers (`atomic_add`) over pre-packed free-index pools—eliminating lock-free CAS ABA deadlocks.
-* **32-Hop Chain Walking & GPU-Resident Compaction**: When working-set caps are reached, a Stop-the-World GC runs entirely inside VRAM (`gc_mark_roots`, 32-hop `gc_mark_propagate` with 8x asynchronous batch dispatch, and `gc_sweep_and_pack`).
-* **Sub-5ms GC Pauses**: By eliminating PCIe host readbacks during compaction, typical GC pause times are reduced from ~250 ms down to **1.8 ms – 4.5 ms** (well within a 60fps frame budget), keeping peak heap usage compact (~1M cells across 100k+ steps).
+### 3. Wait-Free GPU-Resident Parallel Copying GC
+* **Lock-Free Speculative Forwarding (`gc_forward_word_parallel`)**: Avoids spin-lock deadlocks within GPU SIMT warps by speculatively allocating (`atomic_add`) and copying objects into `new_heap` before publishing `TAG_FORWARDED` pointers via `atomic_cmpxchg`.
+* **Parallel Root Forwarding & BFS Wavefront Scanning**: `gc_copy_roots` forwards query roots and active context registers in parallel across all contexts, followed by iterative parallel BFS wavefront scans (`gc_scan_wave`) guided by object boundary marks (`obj_marks`).
+* **Zero-ABA Context Pool Compaction**: Freed context slots are reclaimed in parallel into `free_ctx_pool` (`gc_repack_contexts`) and claimed via atomic bump pointers (`atomic_add`), eliminating CAS ABA loops.
+* **Sub-10ms GC Pauses at Scale**: Runs entirely inside VRAM without PCIe host readbacks, reducing worst-case GC pause times on `queen(12)` (~3.75M surviving heap words, 540k+ contexts) from **1,908.36 ms** down to **9.87 ms** (nearly 200x speedup).
 
-### 3. Real-Time 3-Pane Visualization Dashboard
+### 4. Real-Time 3-Pane Visualization Dashboard (with `--headless` Support)
 
 * **Top-Left — Live Context Activity Map (`ctx_state`)**:
   * **Dark Navy**: `FREE` (idle / reclaimed context slot)
-  * **Green**: `READY` (actively executing micro-instructions)
-  * **Orange**: `SUSPEND` (waiting for an unbound variable to be instantiated)
-  * **White**: `SPAWNED` (newly forked goal in its first step)
-* **Top-Right — Live Variable Binding Stream (`env_bind`)**:
-  * **Dark Navy**: Unbound variable slot (`-1`)
-  * **Cyan / Magenta / Multi-color**: Single-assignment variable bound to a heap cell (hashed from the target heap index to visualize data-flow waves)
+  * **Emerald Green**: `READY` (actively executing micro-instructions)
+  * **Amber / Orange**: `SUSPEND` (waiting for an unbound variable to be instantiated)
+  * **Cyan**: `SPAWNED` (newly forked goal in its first step)
+* **Top-Right — Live Unified Heap Map (`heap_active`)**:
+  * **Semantic Tag Palette**: Colors each 32-bit word by its 3-bit tag—**Bright Cyan** (`TAG_UNBOUND`, unbound variable cell), **Blue** (`TAG_REF`, bound link), **Green** (`TAG_INT` / `TAG_ATOM`, immediate values), **Gold** (`TAG_LIST`), **Magenta / Purple** (`TAG_STRUCT` / `TAG_HDR`), and **Red** (`TAG_FORWARDED` during GC)—with subtle value-based shading.
+  * **Write Heatmap**: Cells modified since the previous frame glow brighter, highlighting active concurrent reductions.
+  * **Allocation Scanline**: A bright white horizontal cursor marks the current `heap_alloc_ptr` frontier, sweeping downward during execution and snapping upward immediately after a copying GC cycle.
+  * **Dark Navy**: Unallocated heap region (`idx >= heap_alloc_ptr`).
 * **Bottom — Time-Series Process Activity Waveform**:
   * **Green area**: Active processes (`READY` + `SPAWNED`) per frame
   * **Orange area**: Suspended processes (`SUSPEND`) stacked above active processes
 
 ![Dashboard sample of queen 9](docs/queen9.gif)
 
+More visualization examples (`primes(10000)`, `queen(10)`, `queen(11)`, etc.) are available in the **[Dashboard Visualization Gallery](docs/dashboard_gallery.md)**.
+
 #### Reading the Memory Patterns
-Because the top two panes directly dump raw physical VRAM indices (`0 .. 49,151`) without compaction, the visual patterns reflect the internal mechanics of the VM:
-* **Striped / Sparse Patterns in `env_bind` (Top-Right)**: Each predicate activation claims a fixed `24`-word register frame (`FRAME_SIZE = 24`). Input argument slots (`0 .. arity - 1`) and unused tail slots remain untouched in `env_bind`, while only newly created local logic variables (`TAG_VAR`) are written upon unification (`OP_UNIFY`). This creates periodic dark stripes interspersed with glowing stream-communication points.
+Because the top two panes directly map physical VRAM address ranges without compaction, the visual patterns reflect the internal mechanics of the VM:
+* **Sweeping Scanline & Layered Bands in `heap_active` (Top-Right)**: Unlike the previous separate `env_bind` stripes, the unified heap allocates variables, list cells, and structures contiguously from the bottom of the frontier. The white scanline visibly tracks allocation pressure, while copying GC compacts surviving data back toward address `0` and leaves a clean dark navy region below.
 * **Mosaic Blinking in `ctx_state` (Top-Left)**: Tail-call optimization (`OP_JUMP`) reuses the same context slot in place, causing hot loops to flicker on individual pixels. After a Garbage Collection cycle, reclaimed slots are repacked into `free_ctx_pool`, so newly spawned goals fill scattered holes across the address space rather than advancing linearly.
 
 ---
