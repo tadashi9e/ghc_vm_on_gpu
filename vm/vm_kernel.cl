@@ -626,66 +626,104 @@ __kernel void vm_step_micro(
 }
 
 // =====================================================================
-// Cheney's Copying GC for Unified Heap
+// Parallel Wait-Free Copying GC Kernels
+//   1. gc_copy_roots : Parallel root forwarding across all contexts
+//   2. gc_scan_wave  : Parallel BFS wavefront scan over new_heap
 // =====================================================================
-inline int gc_forward_word(int word,
-                           __global int* restrict old_heap,
-                           __global int* restrict new_heap,
-                           volatile int*          to_ptr,
-                           const int              max_heap) {
-  // Path-compress bound variable chains directly on old_heap before copying
+
+#define READ_OLD_HEAP(idx)       atomic_add(&old_heap[idx], 0)
+#define READ_NEW_HEAP(idx)       atomic_add(&new_heap[idx], 0)
+#define WRITE_OLD_HEAP(idx, val) atomic_xchg(&old_heap[idx], (val))
+#define WRITE_NEW_HEAP(idx, val) atomic_xchg(&new_heap[idx], (val))
+
+// Wait-Free Parallel Forwarding (marks object start positions in obj_marks)
+inline int gc_forward_word_parallel(int word,
+                                    __global int* restrict old_heap,
+                                    __global int* restrict new_heap,
+                                    __global int* restrict obj_marks,
+                                    __global int* restrict to_ptr,
+                                    const int              max_heap) {
+  // 1. Path-compress bound variable chains directly on old_heap
   int steps = 0;
   while (GET_TAG(word) == TAG_REF && steps < 65536) {
     const int ptr = GET_VAL(word);
     if (ptr < 0 || ptr >= max_heap) break;
-    const int cell = old_heap[ptr];
-    if (GET_TAG(cell) == TAG_UNBOUND || GET_TAG(cell) == TAG_FORWARDED) break;
+    const int cell = READ_OLD_HEAP(ptr);
+    const int t = GET_TAG(cell);
+    if (t == TAG_UNBOUND || t == TAG_FORWARDED) break;
     word = cell;
     steps++;
   }
+
   const int tag = GET_TAG(word);
   if (tag != TAG_REF && tag != TAG_LIST && tag != TAG_STRUCT) {
     return word; // TAG_INT, TAG_ATOM are immediate
   }
+
   const int old_ptr = GET_VAL(word);
   if (old_ptr < 0 || old_ptr >= max_heap) return word;
-  const int first_word = old_heap[old_ptr];
-  if (GET_TAG(first_word) == TAG_FORWARDED) {
-    const int fwd_ptr = GET_VAL(first_word);
-    if (tag == TAG_REF)  return MAKE_REF(fwd_ptr);
-    if (tag == TAG_LIST) return MAKE_LIST(fwd_ptr);
-    return MAKE_STRUCT(fwd_ptr);
-  }
-  const int new_ptr = *to_ptr;
-  if (tag == TAG_REF) {
-    // Unbound variable cell (1 word, self-referential in new_heap)
-    if (new_ptr + 1 > max_heap) return word;
-    *to_ptr = new_ptr + 1;
-    new_heap[new_ptr] = MAKE_UNBOUND(new_ptr);
-    old_heap[old_ptr] = MAKE_FWD(new_ptr);
-    return MAKE_REF(new_ptr);
-  } else if (tag == TAG_LIST) {
-    // List cell (2 words: [Head, Tail])
-    if (new_ptr + 2 > max_heap) return word;
-    *to_ptr = new_ptr + 2;
-    new_heap[new_ptr]     = old_heap[old_ptr];
-    new_heap[new_ptr + 1] = old_heap[old_ptr + 1];
-    old_heap[old_ptr]     = MAKE_FWD(new_ptr);
-    return MAKE_LIST(new_ptr);
-  } else {
-    // Struct cell (1 + arity words: [Header(TAG_HDR), arg0..])
-    const int n_words = 1 + GET_HDR_ARITY(first_word);
-    if (new_ptr + n_words > max_heap) return word;
-    *to_ptr = new_ptr + n_words;
-    for (int k = 0; k < n_words; ++k) {
-      new_heap[new_ptr + k] = old_heap[old_ptr + k];
+
+  for (;;) {
+    const int first_word = READ_OLD_HEAP(old_ptr);
+    if (GET_TAG(first_word) == TAG_FORWARDED) {
+      const int fwd_ptr = GET_VAL(first_word);
+      if (tag == TAG_REF)  return MAKE_REF(fwd_ptr);
+      if (tag == TAG_LIST) return MAKE_LIST(fwd_ptr);
+      return MAKE_STRUCT(fwd_ptr);
     }
-    old_heap[old_ptr] = MAKE_FWD(new_ptr);
-    return MAKE_STRUCT(new_ptr);
+
+    int n_words = 1;
+    if (tag == TAG_LIST) {
+      n_words = 2;
+    } else if (tag == TAG_STRUCT) {
+      n_words = 1 + GET_HDR_ARITY(first_word);
+    }
+
+    // Speculatively allocate slot in new_heap
+    const int new_ptr = atomic_add(to_ptr, n_words);
+    if (new_ptr + n_words > max_heap) return word;
+
+    // Copy object payload BEFORE publishing forwarding pointer
+    if (tag == TAG_REF) {
+      WRITE_NEW_HEAP(new_ptr, MAKE_UNBOUND(new_ptr));
+    } else if (tag == TAG_LIST) {
+      WRITE_NEW_HEAP(new_ptr,     first_word);
+      WRITE_NEW_HEAP(new_ptr + 1, READ_OLD_HEAP(old_ptr + 1));
+    } else {
+      WRITE_NEW_HEAP(new_ptr, first_word);
+      for (int k = 1; k < n_words; ++k) {
+        WRITE_NEW_HEAP(new_ptr + k, READ_OLD_HEAP(old_ptr + k));
+      }
+    }
+
+    // Atomically publish forwarding pointer to old_heap[old_ptr]
+    const int fwd_word = MAKE_FWD(new_ptr);
+    const int prev = atomic_cmpxchg(&old_heap[old_ptr], first_word, fwd_word);
+    if (prev == first_word) {
+      // Won the race! Mark object boundary for parallel wavefront scan:
+      //   1 = REF (skip), 2 = LIST (scan 2 words), 3 = STRUCT (scan arity words)
+      int mark = (tag == TAG_REF) ? 1 : ((tag == TAG_LIST) ? 2 : 3);
+      atomic_xchg(&obj_marks[new_ptr], mark);
+      for (int k = 1; k < n_words; ++k) {
+        atomic_xchg(&obj_marks[new_ptr + k], 0);
+      }
+      if (tag == TAG_REF)  return MAKE_REF(new_ptr);
+      if (tag == TAG_LIST) return MAKE_LIST(new_ptr);
+      return MAKE_STRUCT(new_ptr);
+    } else {
+      // Lost the race: mark speculative slots as 0 (padding) and retry to read winner
+      for (int k = 0; k < n_words; ++k) {
+        WRITE_NEW_HEAP(new_ptr + k, MAKE_UNBOUND(new_ptr + k));
+        atomic_xchg(&obj_marks[new_ptr + k], 0);
+      }
+    }
   }
 }
 
-__kernel void copy_gc(
+// ---------------------------------------------------------------------
+// Kernel 1: Parallel Root Forwarding (1 work-item per context slot)
+// ---------------------------------------------------------------------
+__kernel void gc_copy_roots(
     const int              num_query_vars,
     __global int* restrict query_var_words,
     const int              ctx_used,
@@ -693,56 +731,70 @@ __kernel void copy_gc(
     __global int* restrict reg_file,
     __global int* restrict old_heap,
     __global int* restrict new_heap,
-    __global int* restrict heap_alloc_ptr,
+    __global int* restrict obj_marks,
+    __global int* restrict to_ptr,
     const int              max_heap) {
-  if (get_global_id(0) != 0) return;
-  volatile int to_ptr = 0;
-  // 1. Roots: Query variables
-  for (int q = 0; q < num_query_vars; ++q) {
-    query_var_words[q] = gc_forward_word(
-        query_var_words[q],
-        old_heap, new_heap, &to_ptr, max_heap);
+  const int gid = get_global_id(0);
+
+  // Thread 0 forwards query root variables
+  if (gid == 0) {
+    for (int q = 0; q < num_query_vars; ++q) {
+      query_var_words[q] = gc_forward_word_parallel(
+          query_var_words[q], old_heap, new_heap, obj_marks, to_ptr, max_heap);
+    }
   }
-  // 2. Roots: Active contexts' private register frames
-  for (int c = 0; c < ctx_used; ++c) {
-    if (atomic_add(&ctx_state[c], 0) != STATE_FREE) {
-      int base = c * FRAME_SIZE;
+
+  // Every thread processes its own context's 24 registers in parallel
+  if (gid < ctx_used) {
+    if (atomic_add(&ctx_state[gid], 0) != STATE_FREE) {
+      const int base = gid * FRAME_SIZE;
       for (int r = 0; r < FRAME_SIZE; ++r) {
-        reg_file[base + r] = gc_forward_word(
-            reg_file[base + r],
-            old_heap, new_heap, &to_ptr, max_heap);
+        const int w = reg_file[base + r];
+        const int tag = GET_TAG(w);
+        if (tag == TAG_REF || tag == TAG_LIST || tag == TAG_STRUCT) {
+          reg_file[base + r] = gc_forward_word_parallel(
+              w, old_heap, new_heap, obj_marks, to_ptr, max_heap);
+        }
       }
     }
   }
-  // 3. Cheney Scan Loop over new_heap
-  int scan_ptr = 0;
-  while (scan_ptr < to_ptr) {
-    const int first = new_heap[scan_ptr];
-    if (GET_TAG(first) == TAG_HDR) {
-      // STRUCT object: [Header, arg0, ..., arg_{ar-1}]
-      const int ar = GET_HDR_ARITY(first);
-      for (int k = 0; k < ar; ++k) {
-        new_heap[scan_ptr + 1 + k] = gc_forward_word(
-            new_heap[scan_ptr + 1 + k],
-            old_heap, new_heap, &to_ptr, max_heap);
-      }
-      scan_ptr += (1 + ar);
-    } else if (GET_TAG(first) == TAG_UNBOUND) {
-      // Unbound REF cell (1 word)
-      scan_ptr += 1;
-    } else {
-      // LIST object: [Head, Tail] (2 words)
-      new_heap[scan_ptr]     =
-          gc_forward_word(new_heap[scan_ptr],
-                          old_heap, new_heap, &to_ptr, max_heap);
-      new_heap[scan_ptr + 1] =
-          gc_forward_word(new_heap[scan_ptr + 1],
-                          old_heap, new_heap, &to_ptr, max_heap);
-      scan_ptr += 2;
-    }
-  }
-  *heap_alloc_ptr = (to_ptr > 0) ? to_ptr : 1;
 }
+
+// ---------------------------------------------------------------------
+// Kernel 2: Parallel BFS Wavefront Scan (scans [scan_begin, scan_end))
+// ---------------------------------------------------------------------
+__kernel void gc_scan_wave(
+    const int              scan_begin,
+    const int              scan_end,
+    __global int* restrict old_heap,
+    __global int* restrict new_heap,
+    __global int* restrict obj_marks,
+    __global int* restrict to_ptr,
+    const int              max_heap) {
+  const int pos = scan_begin + get_global_id(0);
+  if (pos >= scan_end) return;
+
+  // Only threads landing on an object start boundary do work
+  const int mark = atomic_add(&obj_marks[pos], 0);
+  if (mark <= 1) return; // 0 = interior/padding, 1 = unbound REF (no children)
+
+  if (mark == 2) {
+    // LIST object: scan Head (pos) and Tail (pos + 1)
+    const int w0 = READ_NEW_HEAP(pos);
+    const int w1 = READ_NEW_HEAP(pos + 1);
+    WRITE_NEW_HEAP(pos,     gc_forward_word_parallel(w0, old_heap, new_heap, obj_marks, to_ptr, max_heap));
+    WRITE_NEW_HEAP(pos + 1, gc_forward_word_parallel(w1, old_heap, new_heap, obj_marks, to_ptr, max_heap));
+  } else if (mark == 3) {
+    // STRUCT object: scan arity arguments starting at pos + 1
+    const int hdr = READ_NEW_HEAP(pos);
+    const int ar  = GET_HDR_ARITY(hdr);
+    for (int k = 0; k < ar; ++k) {
+      const int wk = READ_NEW_HEAP(pos + 1 + k);
+      WRITE_NEW_HEAP(pos + 1 + k, gc_forward_word_parallel(wk, old_heap, new_heap, obj_marks, to_ptr, max_heap));
+    }
+  }
+}
+
 // =====================================================================
 // Reclaim Freed Contexts into free_ctx_pool
 // =====================================================================

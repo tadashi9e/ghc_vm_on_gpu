@@ -262,7 +262,8 @@ class GhcGpuServer:
         self.prg = cl.Program(self.ctx, kernel_src).build()
 
         self.knl_micro         = cl.Kernel(self.prg, "vm_step_micro")
-        self.knl_copy_gc       = cl.Kernel(self.prg, "copy_gc")
+        self.knl_gc_roots      = cl.Kernel(self.prg, "gc_copy_roots")
+        self.knl_gc_wave       = cl.Kernel(self.prg, "gc_scan_wave")
         self.knl_repack_ctx    = cl.Kernel(self.prg, "gc_repack_contexts")
         if self.has_gui:
             pygame.init()
@@ -364,7 +365,7 @@ class GhcGpuServer:
         surf = pygame.surfarray.make_surface(canvas.swapaxes(0, 1))
         self.screen.blit(surf, (0, 0))
         pygame.display.set_caption(
-            f"GHC VM on GPU | Step: {step} | Ready: {n_ready} | Susp: {n_suspend} | GC: {gc_count} | {elapsed_ms:.1f}ms"
+            f"GHC VM on GPU | Step: {step:6d} | Ready: {n_ready:6d} | Susp: {n_suspend:6d} | GC: {gc_count:4d} | {elapsed_ms:.1f}ms"
         )
         pygame.display.flip()
 
@@ -428,38 +429,60 @@ class GhcGpuServer:
     def run_gc(self, bufs, b_heap_active, b_heap_backup, ctx_used, heap_used, num_query_vars):
         t_gc0 = time.perf_counter()
 
-        # 1. Cheney Copying GC on Unified Heap
-        self.knl_copy_gc(
-            self.queue, (1,), None,
+        zero_buf = np.zeros(1, dtype=np.int32)
+        cl.enqueue_copy(self.queue, bufs["heap_alloc_ptr"], zero_buf)
+
+        # 1. Parallel Root Forwarding (all active contexts simultaneously)
+        grid_roots = max(ctx_used, 1)
+        self.knl_gc_roots(
+            self.queue, (grid_roots,), None,
             np.int32(num_query_vars), bufs["qvar_words"],
             np.int32(ctx_used), bufs["ctx_state"], bufs["reg_file"],
-            b_heap_active, b_heap_backup,
+            b_heap_active, b_heap_backup, bufs["obj_marks"],
             bufs["heap_alloc_ptr"], np.int32(MAX_HEAP)
         )
 
-        # 2. Reclaim Freed Contexts
-        zero_buf = np.zeros(1, dtype=np.int32)
+        # 2. Parallel BFS Wavefront Loop until no new objects are copied
+        scan_begin = 0
+        ptr_host = np.zeros(1, dtype=np.int32)
+        waves = 0
+        while True:
+            cl.enqueue_copy(self.queue, ptr_host, bufs["heap_alloc_ptr"]).wait()
+            scan_end = int(ptr_host.item(0))
+            if scan_begin >= scan_end:
+                break
+            wave_size = scan_end - scan_begin
+            self.knl_gc_wave(
+                self.queue, (wave_size,), None,
+                np.int32(scan_begin), np.int32(scan_end),
+                b_heap_active, b_heap_backup, bufs["obj_marks"],
+                bufs["heap_alloc_ptr"], np.int32(MAX_HEAP)
+            )
+            scan_begin = scan_end
+            waves += 1
+
+        # Ensure surviving heap pointer is at least 1
+        surviving = max(1, scan_begin)
+        if scan_begin == 0:
+            cl.enqueue_copy(self.queue, bufs["heap_alloc_ptr"], np.array([1], dtype=np.int32))
+
+        # 3. Reclaim Freed Contexts in parallel
         cl.enqueue_copy(self.queue, bufs["free_ctx_cur"], zero_buf)
         cl.enqueue_copy(self.queue, bufs["free_ctx_cnt"], zero_buf)
-
-        grid_ctx = max(ctx_used, 1)
         self.knl_repack_ctx(
-            self.queue, (grid_ctx,), None,
+            self.queue, (grid_roots,), None,
             np.int32(ctx_used), bufs["ctx_state"],
             bufs["free_ctx_pool"], bufs["free_ctx_cnt"]
         )
 
-        out_ctx_cnt  = np.zeros(1, dtype=np.int32)
-        out_heap_ptr = np.zeros(1, dtype=np.int32)
-        cl.enqueue_copy(self.queue, out_ctx_cnt,  bufs["free_ctx_cnt"])
-        cl.enqueue_copy(self.queue, out_heap_ptr, bufs["heap_alloc_ptr"]).wait()
+        out_ctx_cnt = np.zeros(1, dtype=np.int32)
+        cl.enqueue_copy(self.queue, out_ctx_cnt, bufs["free_ctx_cnt"]).wait()
 
-        surviving = int(out_heap_ptr.item(0))
         reclaimed = max(0, heap_used - surviving)
         pct = (reclaimed / heap_used * 100.0) if heap_used > 0 else 0.0
         gc_ms = (time.perf_counter() - t_gc0) * 1000.0
         logger.info(
-            f"[GPU-GC] {gc_ms:.2f}ms | heap: {heap_used} -> {surviving} "
+            f"[GPU-GC] {gc_ms:.2f}ms (waves={waves}) | heap: {heap_used} -> {surviving} "
             f"(reclaimed: {reclaimed}, {pct:.1f}%) | recycled ctx={out_ctx_cnt.item(0)}"
         )
         return int(out_ctx_cnt.item(0)), surviving
@@ -587,6 +610,7 @@ class GhcGpuServer:
         # (E) Query roots & flags
         qvar_arr     = np.array(tagged_query_vars if len(tagged_query_vars) > 0 else [make_atom(FID_NIL)], dtype=np.int32)
         b_qvar_words = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=qvar_arr)
+        b_obj_marks = cl.Buffer(self.ctx, mf.READ_WRITE, size=MAX_HEAP * 4)
 
         status_flag = np.zeros(8, dtype=np.int32)
         active_flag = np.zeros(1, dtype=np.int32)
@@ -598,6 +622,7 @@ class GhcGpuServer:
             "reg_file":       b_reg_file,
             "qvar_words":     b_qvar_words,
             "heap_alloc_ptr": b_heap_ptr,
+            "obj_marks":      b_obj_marks,
             "free_ctx_pool":  b_free_ctx_pool,
             "free_ctx_cur":   b_free_ctx_cur,
             "free_ctx_cnt":   b_free_ctx_cnt,
