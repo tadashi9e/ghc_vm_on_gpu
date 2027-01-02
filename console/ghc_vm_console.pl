@@ -323,10 +323,19 @@ compile_guard_chain([check_nil(Reg) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 
+compile_guard_chain([seq(1,_),
+                     Out,
+                     call(integer/1) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
+    !,
+    guard_out_to_slot(Out, RMap0, RMapA, S0, S1, I0, Ia, Slot),
+    emit_micro(match_int, reg(Slot), empty, empty, pc(NextPC), pc(FailPC), Ia, I1, _),
+    current_pc(I1, NextPC),
+    compile_guard_chain(Rest, FailPC, RMapA, RMap2, S1, S2, H0, H2, I1, I2).
+
 compile_guard_chain([check_constant(C, Reg) | Rest], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
     integer(C), !,
     lookup_reg(Reg, RMap0, V0),
-    emit_micro(match_int, reg(V0), integer(C), empty, pc(NextPC), pc(FailPC), I0, I1, _),
+    emit_micro(cmp_i, reg(V0), integer(C), type('=='), pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     compile_guard_chain(Rest, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 
@@ -425,7 +434,7 @@ run_read_followups([nil(Slot) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I
     current_pc(I1, NextPC),
     run_read_followups(Fs, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).
 run_read_followups([const(Slot, C) | Fs], FailPC, RMap0, RMap2, S0, S2, H0, H2, I0, I2) :-
-    emit_micro(match_int, reg(Slot), integer(C), empty,
+    emit_micro(cmp_i, reg(Slot), integer(C), type('=='),
                pc(NextPC), pc(FailPC), I0, I1, _),
     current_pc(I1, NextPC),
     run_read_followups(Fs, FailPC, RMap0, RMap2, S0, S2, H0, H2, I1, I2).

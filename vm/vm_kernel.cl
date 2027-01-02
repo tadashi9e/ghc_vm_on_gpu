@@ -294,7 +294,7 @@ __kernel void vm_step_micro(
     if (GET_TAG(u) == TAG_REF) {
       ctx_susp_flag[i] = 1;
       next_pc = fail;
-    } else if (GET_TAG(u) == TAG_INT && GET_VAL(u) == a1) {
+    } else if (GET_TAG(u) == TAG_INT) {
       next_pc = ok;
     } else {
       next_pc = fail;

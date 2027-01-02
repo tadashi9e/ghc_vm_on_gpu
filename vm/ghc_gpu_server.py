@@ -1,3 +1,5 @@
+#! /bin/env python3
+# -*- mode: python -*-
 import argparse
 import json
 import logging
